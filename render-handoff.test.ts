@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { expect, test } from "bun:test";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import fixture from "./handoff/p3285-2026-09-18T21:45:04.914Z.json";
 
 const scope = "PASS/FAIL covers camspec conformance only. Clock and scene observations are not part of it and do not establish time accuracy or physical location.";
@@ -258,4 +259,114 @@ test("render-handoff rollback line: markup in either rollback field is escaped",
       expect(existsSync(join(root, "handoff.pdf"))).toBeFalse();
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("render-handoff pdf: the browser runs without a shell on a path holding shell metacharacters", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "onvif-render-pdf-")));
+  try {
+    const emptyPath = join(root, "empty-path");
+    mkdirSync(emptyPath);
+    const handoffDir = join(root, 'hand"off $(: > pwned) `: > tick`');
+    mkdirSync(handoffDir);
+    const file = join(handoffDir, "h.json");
+    const out = join(handoffDir, "h");
+    copyFileSync(join(import.meta.dir, "handoff/p3285-2026-09-18T21:45:04.914Z.json"), file);
+
+    function browserDir(home: string, version: string) {
+      const dir = join(home, "Library/Caches/ms-playwright", `chromium_headless_shell-${version}`, "chrome-headless-shell-mac-arm64");
+      mkdirSync(dir, { recursive: true });
+      return dir;
+    }
+    function browser(home: string, version: string, exitCode = 0) {
+      const bin = join(browserDir(home, version), "chrome-headless-shell");
+      writeFileSync(bin, `#!/bin/sh
+printf '%s\\n' "$@" > "$0.argv"
+for arg in "$@"; do
+  case "$arg" in
+    --user-data-dir=*) profile="\${arg#--user-data-dir=}" ;;
+    --print-to-pdf=*) pdf="\${arg#--print-to-pdf=}" ;;
+  esac
+done
+if [ -d "$profile" ]; then printf '%s\\n' profile-present >> "$0.argv"; fi
+${exitCode === 0 ? 'printf \'%s\' stand-in-pdf > "$pdf"' : ""}
+exit ${exitCode}
+`, { mode: 0o755 });
+      return bin;
+    }
+    function run(home: string | undefined, cwd: string, input: string, invalidTmp = false) {
+      const temp = mkdtempSync(join(root, "profiles-"));
+      if (invalidTmp) {
+        rmSync(temp, { recursive: true });
+        writeFileSync(temp, "not a directory");
+      }
+      const env = home === undefined ? { PATH: emptyPath, TMPDIR: temp } : { HOME: home, PATH: emptyPath, TMPDIR: temp };
+      const result = Bun.spawnSync([process.execPath, join(import.meta.dir, "render-handoff.ts"), input, "--pdf"], {
+        cwd, env, stdout: "pipe", stderr: "pipe",
+      });
+      return { result, temp };
+    }
+    function checkBrowser(bin: string, temp: string, output: string) {
+      const lines = readFileSync(`${bin}.argv`, "utf8").trimEnd().split("\n");
+      const profile = lines[1]!.slice("--user-data-dir=".length);
+      expect(lines).toEqual([
+        "--no-pdf-header-footer", `--user-data-dir=${profile}`, "--virtual-time-budget=3000",
+        `--print-to-pdf=${output}.pdf`, pathToFileURL(`${out}.html`).href, "profile-present",
+      ]);
+      expect(profile.startsWith(join(temp, "render-handoff-"))).toBeTrue();
+      expect(existsSync(profile)).toBeFalse();
+      expect(readdirSync(temp)).toEqual([]);
+    }
+    function checkNoShellEffects() {
+      for (const dir of [root, handoffDir]) {
+        for (const marker of ["pwned", "tick"]) expect(existsSync(join(dir, marker))).toBeFalse();
+      }
+    }
+
+    const home = join(root, "home");
+    const selected = browser(home, "999");
+    const numericLatest = browser(home, "1100");
+    browserDir(home, "9999");
+    for (const [cwd, input, output] of [[root, file, out], [handoffDir, "h.json", "h"]] as const) {
+      const { result, temp } = run(home, cwd, input);
+      expect(result.stderr.toString()).toBe("");
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.toString()).toBe(`${output}.html\n${output}.pdf\n`);
+      expect(existsSync(`${numericLatest}.argv`)).toBeFalse();
+      checkBrowser(selected, temp, output);
+      expect(readFileSync(`${out}.pdf`, "utf8")).toBe("stand-in-pdf");
+      checkNoShellEffects();
+      rmSync(`${selected}.argv`);
+      rmSync(`${out}.pdf`);
+    }
+
+    const failingHome = join(root, "failing-home");
+    const failing = browser(failingHome, "1200", 23);
+    const failed = run(failingHome, root, file);
+    expect(failed.result.exitCode).not.toBe(0);
+    expect(failed.result.stdout.toString()).toBe(`${out}.html\n`);
+    checkBrowser(failing, failed.temp, out);
+    expect(existsSync(`${out}.pdf`)).toBeFalse();
+    checkNoShellEffects();
+
+    const missingHome = join(root, "missing-home");
+    mkdirSync(missingHome);
+    const incompleteHome = join(root, "incomplete-home");
+    browserDir(incompleteHome, "1300");
+    const cwdBrowser = browser(root, "1200");
+    for (const absentHome of [missingHome, incompleteHome, undefined, ""]) {
+      for (const invalidTmp of [false, true]) {
+        const { result, temp } = run(absentHome, root, file, invalidTmp);
+        expect(result.exitCode).not.toBe(0);
+        expect(result.stderr.toString()).toContain("chrome-headless-shell not found (bunx playwright install chromium)");
+        expect(result.stdout.toString()).toBe(`${out}.html\n`);
+        if (invalidTmp) expect(readFileSync(temp, "utf8")).toBe("not a directory");
+        else expect(readdirSync(temp)).toEqual([]);
+        expect(existsSync(`${cwdBrowser}.argv`)).toBeFalse();
+        expect(existsSync(`${out}.pdf`)).toBeFalse();
+        checkNoShellEffects();
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

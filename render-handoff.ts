@@ -1,9 +1,11 @@
 // Render a signed camspec handoff (handoff/*.json) to HTML + PDF. JSON stays the source of truth.
 // usage: bun render-handoff.ts handoff/<file>.json [--pdf]
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { basename, dirname, join } from "node:path";
-import { execSync } from "node:child_process";
+import { basename, dirname, join, resolve } from "node:path";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 
 const file = process.argv[2]!;
 const h = JSON.parse(readFileSync(file, "utf8"));
@@ -98,10 +100,17 @@ const out = file.replace(/\.json$/, "");
 writeFileSync(`${out}.html`, html);
 console.log(`${out}.html`);
 if (process.argv.includes("--pdf")) {
-  const bin = execSync(`ls -d "$HOME"/Library/Caches/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-mac-arm64/chrome-headless-shell | tail -1`).toString().trim();
-  if (!existsSync(bin)) throw new Error("chrome-headless-shell not found (bunx playwright install chromium)");
-  const tmp = execSync("mktemp -d").toString().trim();
-  execSync(`"${bin}" --no-pdf-header-footer --user-data-dir="${tmp}" --virtual-time-budget=3000 --print-to-pdf="${out}.pdf" "file://${process.cwd()}/${out}.html"`, { stdio: "ignore" });
-  execSync(`rm -rf "${tmp}"`);
+  const cache = process.env.HOME ? join(process.env.HOME, "Library/Caches/ms-playwright") : undefined;
+  const bin = (cache && existsSync(cache) ? readdirSync(cache)
+    .filter((entry) => entry.startsWith("chromium_headless_shell-"))
+    .map((entry) => join(cache, entry, "chrome-headless-shell-mac-arm64/chrome-headless-shell"))
+    .filter((candidate) => existsSync(candidate)) : []).sort().at(-1);
+  if (!bin) throw new Error("chrome-headless-shell not found (bunx playwright install chromium)");
+  const tmp = mkdtempSync(join(tmpdir(), "render-handoff-"));
+  try {
+    execFileSync(bin, ["--no-pdf-header-footer", `--user-data-dir=${tmp}`, "--virtual-time-budget=3000", `--print-to-pdf=${out}.pdf`, pathToFileURL(resolve(`${out}.html`)).href], { stdio: "ignore" });
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
   console.log(`${out}.pdf`);
 }
