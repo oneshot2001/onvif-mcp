@@ -54,7 +54,7 @@ function accountTransports(body = "<Response/>", camera = accountCamera, options
   const dependencies = {
     curlRequest, currentInvocationId, currentCommandDigest, accountFor, parseParams, parseSnapshotUri, snapshotPath,
     camOf: () => camera, passwords: options.passwords ?? accountPasswords,
-    process: { env: options.env ?? {} },
+    process: { env: options.env ?? {}, umask: (mask: number) => process.umask(mask) },
     Bun: { spawnSync(args: string[], opts: { stdin: Buffer }) {
       calls.push({ args: [...args], stdin: opts.stdin.toString() });
       return { exitCode: 0, stdout: Buffer.from(body), stderr: Buffer.alloc(0) };
@@ -341,6 +341,78 @@ test("snapshot origin: VAPIX keeps its direct image fetch", async () => {
   expect(result).toBe(true);
   expect(calls).toHaveLength(1);
   expect(calls[0]!.args.slice(-3)).toEqual([`${base}/axis-cgi/jpg/image.cgi`, "-o", outFile]);
+});
+
+test("saved frames: only a curl call that writes a file adds group and other bits to the umask, and the incoming umask is restored after it, also when the call throws", async () => {
+  const dependencies = {
+    curlRequest, currentInvocationId, currentCommandDigest, accountFor, parseParams, parseSnapshotUri, snapshotPath,
+    camOf: () => accountCamera, passwords: accountPasswords,
+  };
+  const { vapix, vapixPost, soap, snapshot } = new Function(
+    ...Object.keys(dependencies), snapshotCode + "\nreturn { vapix, vapixPost, soap, snapshot };",
+  )(...Object.values(dependencies));
+  const originalUmask = process.umask.bind(process);
+  const savedUmask = originalUmask(0o777);
+  originalUmask(savedUmask);
+  const readUmask = () => {
+    const mask = originalUmask(0o777);
+    originalUmask(mask);
+    return mask;
+  };
+  const installed: number[] = [];
+  const masks = spyOn(process, "umask").mockImplementation((mask?: number | string) => {
+    expect(typeof mask).toBe("number");
+    installed.push(mask as number);
+    return originalUmask(mask as number);
+  });
+  const calls: Array<{ output: string; mask: number }> = [];
+  const failure = new Error("stand-in spawn failure");
+  let throws = false;
+  const spawn = spyOn(Bun, "spawnSync").mockImplementation(((args: string[]) => {
+    calls.push({ output: args.includes("-o") ? "with -o" : "without -o", mask: readUmask() });
+    if (throws) throw failure;
+    return { exitCode: 0, stdout: Buffer.from("<tt:Uri>https://camera.invalid/snapshot.jpg</tt:Uri>"), stderr: Buffer.alloc(0) };
+  }) as typeof Bun.spawnSync);
+  const outFile = join(tmpdir(), "umask-snapshot.jpg");
+  const expectPreserved = (incoming: number) => {
+    expect(installed.length).toBeGreaterThan(0);
+    for (const mask of installed) expect(mask & incoming).toBe(incoming);
+    expect(installed.at(-1)).toBe(incoming);
+    installed.length = 0;
+  };
+  try {
+    for (const [incoming, expected] of [[0o022, 0o077], [0o077, 0o077], [0o277, 0o277]] as const) {
+      originalUmask(incoming);
+      calls.length = 0;
+      await vapix("get_snapshot", "cam", "/snapshot.jpg", outFile);
+      expect(readUmask()).toBe(incoming);
+      expect(calls).toEqual([{ output: "with -o", mask: expected }]);
+      expectPreserved(incoming);
+      await vapix("get_snapshot", "cam", "/get");
+      await vapixPost("clock_check", "cam", "/json", { method: "read" });
+      await soap("get_snapshot", "cam", "<GetSnapshotUri/>");
+      expect(installed).toEqual([]);
+      expect(await snapshot("get_snapshot", "cam", outFile)).toBe(true);
+      expect(readUmask()).toBe(incoming);
+      expect(calls).toEqual([
+        { output: "with -o", mask: expected },
+        ...Array.from({ length: 4 }, () => ({ output: "without -o", mask: incoming })),
+        { output: "with -o", mask: expected },
+      ]);
+      expectPreserved(incoming);
+      calls.length = 0;
+      throws = true;
+      await expect(vapix("get_snapshot", "cam", "/snapshot.jpg", outFile)).rejects.toBe(failure);
+      expect(calls).toEqual([{ output: "with -o", mask: expected }]);
+      expect(readUmask()).toBe(incoming);
+      expectPreserved(incoming);
+      throws = false;
+    }
+  } finally {
+    spawn.mockRestore();
+    masks.mockRestore();
+    originalUmask(savedUmask);
+  }
 });
 
 test("invocations are installed immediately after server creation, before commission registration", () => {

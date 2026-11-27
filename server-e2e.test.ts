@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SERVER_INSTRUCTIONS } from "./server-instructions";
@@ -16,8 +16,12 @@ function writeCurl(bin: string, logs: string, curlExit: number) {
 logs='${logs.replace(/'/g, "'\\''")}'
 printf '%s\\n' "$@" >> "$logs/argv"
 url=''
+out=''
+previous=''
 for arg do
+  if [ "$previous" = '-o' ]; then out="$arg"; fi
   case "$arg" in http*) printf '%s\\n' "$arg" >> "$logs/hits"; url="$arg" ;; esac
+  previous="$arg"
 done
 # The sentinel preserves trailing LF bytes through command substitution.
 input="$(cat; printf '.')"
@@ -29,6 +33,7 @@ else
   printf '%s\\n' stdin-other >> "$logs/stdin"
 fi
 case "$url" in
+  */axis-cgi/jpg/image.cgi) if [ ${curlExit} -eq 0 ]; then printf '\\377\\330stand-in-frame\\377\\331' > "$out"; fi ;;
   */axis-cgi/param.cgi*) printf '%s\\n' 'root.Brand.ProdShortName=AXIS STANDIN' 'root.Properties.PTZ.PTZ=no' ;;
   */onvif/services) printf '%s\\n' '<tds:GetDeviceInformationResponse><tds:Manufacturer>Standin</tds:Manufacturer><tds:Model>E2E-1</tds:Model><tds:FirmwareVersion>0.0.0</tds:FirmwareVersion></tds:GetDeviceInformationResponse>' ;;
   */axis-cgi/time.cgi) printf '{"apiVersion":"1.0","method":"getDateTimeInfo","data":{"dateTime":"%s"}}\\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" ;;
@@ -75,6 +80,7 @@ async function startServer(agent: string | undefined, curlExit = 7, cameraOverri
     "claude-main": { tools: ["get_receipts"], cameras: ["lobby"] },
     viewer: { tools: ["get_receipts", "ptz_move"], cameras: ["lobby", "dome"], ptz: { maxStep: 30, maxZoomStep: 5 } },
     ops: { tools: ["list_cameras", "clock_check"], cameras: ["lobby", "hall"] },
+    snapper: { tools: ["get_snapshot"], cameras: ["lobby"] },
   } }, null, 2) + "\n");
   writeFileSync(join(home, ".claude", "bin", "cred"), `#!/bin/sh\nprintf '%s\\n' '${password}'\n`, { mode: 0o755 });
   const hits = join(dir, "hits");
@@ -273,4 +279,36 @@ test("server e2e: every receipt binds the startup policy bytes and the configure
   const keys = Object.keys(opsChain[0]);
   const actionIndex = keys.indexOf("action");
   expect(keys.slice(actionIndex + 1, actionIndex + 3)).toEqual(["policy_sha256", "camera_entry_sha256"]);
+}, 60_000);
+
+test("server e2e: a saved snapshot frame is created without group or other permission bits under umask 022", async () => {
+  const incoming = process.umask(0o022);
+  let server: Awaited<ReturnType<typeof startServer>>;
+  try {
+    server = await startServer("snapper", 0);
+  } finally {
+    process.umask(incoming);
+  }
+  const result = await server.callRaw("get_snapshot", { camera: "lobby" });
+  expect(result.isError).not.toBe(true);
+  const chain = server.chain();
+  expect(chain).toHaveLength(1);
+  expect(chain.map((r) => [r.action.tool, r.decision])).toEqual([["get_snapshot", "allow"]]);
+  const args = server.argv().trimEnd().split("\n");
+  expect(args.filter((arg) => arg === "-o")).toHaveLength(1);
+  const frame = args[args.indexOf("-o") + 1]!;
+  const frameName = frame.slice(frame.lastIndexOf("/") + 1);
+  expect(frameName).toMatch(/^snap-lobby-\d+-[0-9a-f]{32}\.jpg$/);
+  expect(realpathSync(frame)).toBe(join(realpathSync(server.root), "receipts", frameName));
+  const bytes = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.from("stand-in-frame"), Buffer.from([0xff, 0xd9])]);
+  expect(readFileSync(frame)).toEqual(bytes);
+  expect(chain[0].result_sha256).toBe(createHash("sha256").update(bytes).digest("hex"));
+  expect(statSync(frame).mode & 0o777).toBe(0o600);
+  expect(server.stdin()).toBe("stdin-ok\n".repeat(2));
+  for (const output of [server.argv(), readFileSync(join(server.root, "receipts", "chain.jsonl"), "utf8"), JSON.stringify(result)]) {
+    expect(output).not.toContain(password);
+  }
+  const verified = Bun.spawnSync([process.execPath, "index.ts", "--verify"], { cwd: server.root, env: server.env });
+  expect(verified.exitCode).toBe(0);
+  expect(verified.stdout.toString()).toBe("chain OK — 1 receipts, every hash linked + signature valid; 0 handoff signatures valid, heads present\n");
 }, 60_000);

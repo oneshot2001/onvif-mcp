@@ -323,8 +323,23 @@ async function vapix(tool: string, camera: string, path: string, outFile?: strin
   const account = accountFor(tool, cam);
   if (passwords[account.credKey] === undefined) return { ok: false, body: "credential tier withheld by the vault" };
   const { args, stdin } = curlRequest({ ...cam, user: account.user }, passwords[account.credKey]!, path, { outFile, invocationId: currentInvocationId(), commandDigest: currentCommandDigest(), unixSocket: process.env.GATEWAY_WITNESS_SOCKET });
-  const p = Bun.spawnSync(args, { stdin: Buffer.from(stdin) });
-  return { ok: p.exitCode === 0, body: p.stdout.toString() };
+  // curl creates the -o file under the process umask. Read it by installing
+  // 0o777, then raise it to incoming | 0o077: neither installed mask removes
+  // an incoming restriction. Frames have no group/other permission bits on a
+  // POSIX filesystem where umask applies; destination default (inherited) ACLs
+  // are outside this guarantee and were not inspected. Bun.spawnSync is
+  // synchronous, so no JavaScript in this process runs inside the window.
+  // Already-dispatched asynchronous creations can observe either mask, even
+  // 0o777; this does not isolate concurrent filesystem work. Existing files
+  // keep their modes.
+  const umask = outFile === undefined ? undefined : process.umask(0o777);
+  try {
+    if (umask !== undefined) process.umask(umask | 0o077);
+    const p = Bun.spawnSync(args, { stdin: Buffer.from(stdin) });
+    return { ok: p.exitCode === 0, body: p.stdout.toString() };
+  } finally {
+    if (umask !== undefined) process.umask(umask);
+  }
 }
 
 async function vapixPost(tool: string, camera: string, path: string, body: unknown): Promise<{ ok: boolean; body: string }> {
