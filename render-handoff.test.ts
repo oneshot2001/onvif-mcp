@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { expect, test } from "bun:test";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -147,6 +147,116 @@ test.each(["match", "missing", "changed"])("renders scene sidecar %s against the
   expect(html).toContain("PTZ position read after the frame (device-reported): pan 143.25° tilt -31.81° zoom 100 (VAPIX zoom units)");
   expect(html).toContain("Location (entered by the installer, not verified): &lt;gate&gt;&amp;");
   expect(html).not.toContain("<gate>");
+});
+
+test("render-handoff scene: a frame this account may not read renders as unreadable and the run exits nonzero, and other read errors are not hidden", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "onvif-render-unreadable-")));
+  try {
+    const file = join(root, "handoff.json");
+    const frame = join(root, "handoff.jpg");
+    const htmlFile = join(root, "handoff.html");
+    const pdfFile = join(root, "handoff.pdf");
+    const bytes = readFileSync(join(import.meta.dir, "fixtures/scene/synthetic-8x8.jpg"));
+    const hash = createHash("sha256").update(bytes).digest("hex");
+    writeFileSync(file, JSON.stringify({ ...fixture, scene: {
+      reference_frame: { file: "handoff.jpg", sha256: hash }, ptz_position: null, location: null,
+    } }));
+    writeFileSync(frame, bytes);
+    const emptyPath = join(root, "empty-path");
+    const home = join(root, "home");
+    const temp = join(root, "tmp");
+    mkdirSync(emptyPath);
+    mkdirSync(temp);
+    const browserDir = join(home, "Library/Caches/ms-playwright/chromium_headless_shell-1/chrome-headless-shell-mac-arm64");
+    mkdirSync(browserDir, { recursive: true });
+    writeFileSync(join(browserDir, "chrome-headless-shell"), `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    --print-to-pdf=*) printf '%s' stand-in-pdf > "\${arg#--print-to-pdf=}" ;;
+  esac
+done
+`, { mode: 0o755 });
+    const stub = join(root, "frame-error.ts");
+    writeFileSync(stub, `import * as fs from "node:fs";
+import { mock } from "bun:test";
+const original = { ...fs };
+mock.module("node:fs", () => ({
+  ...original,
+  readFileSync(path, ...args) {
+    if (path === process.env.FRAME_PATH) {
+      const code = process.env.FRAME_ERROR;
+      throw Object.assign(new Error(code + ": stand-in error"), { code });
+    }
+    return original.readFileSync(path, ...args);
+  },
+  existsSync(path) {
+    if (path === process.env.FRAME_PATH && process.env.FRAME_HIDE === "1") return false;
+    return original.existsSync(path);
+  },
+}));
+`);
+    function run(code?: string, hide = false, pdf = false) {
+      rmSync(htmlFile, { force: true });
+      rmSync(pdfFile, { force: true });
+      const env = { HOME: home, PATH: emptyPath, TMPDIR: temp };
+      return Bun.spawnSync([
+        process.execPath, ...(code ? ["--preload", stub] : []),
+        join(import.meta.dir, "render-handoff.ts"), file, ...(pdf ? ["--pdf"] : []),
+      ], {
+        cwd: root, stdout: "pipe", stderr: "pipe",
+        env: code ? { ...env, FRAME_PATH: frame, FRAME_ERROR: code, FRAME_HIDE: hide ? "1" : "0" } : env,
+      });
+    }
+    function checkUnreadable(result: ReturnType<typeof run>, code: string, pdf = false) {
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout.toString()).toBe(`${htmlFile}\n${pdf ? `${pdfFile}\n` : ""}`);
+      expect(result.stderr.toString()).toBe(`render-handoff: frame file unreadable (${code}: ${frame}); its hash was not checked\n`);
+      const html = readFileSync(htmlFile, "utf8");
+      expect(html).toContain(`Frame: handoff.jpg<br>sha256 ${hash}<br>frame file unreadable; not checked against the hash recorded in the handoff</p>`);
+      for (const state of ["frame file matches the signed hash", "frame file does not match the signed hash", "frame file missing"]) {
+        expect(html).not.toContain(state);
+      }
+      if (pdf) expect(readFileSync(pdfFile, "utf8")).toBe("stand-in-pdf");
+    }
+
+    checkUnreadable(run("EACCES"), "EACCES");
+    checkUnreadable(run("EPERM"), "EPERM");
+    checkUnreadable(run("EACCES", true), "EACCES");
+    checkUnreadable(run("EACCES", true, true), "EACCES", true);
+
+    const ioError = run("EIO");
+    expect(ioError.exitCode).not.toBe(0);
+    expect(ioError.stderr.toString()).toContain("EIO: stand-in error");
+    expect(ioError.stdout.toString()).toBe("");
+    expect(existsSync(htmlFile)).toBeFalse();
+
+    const missing = run("ENOENT");
+    expect(missing.exitCode).toBe(0);
+    expect(missing.stderr.toString()).toBe("");
+    expect(missing.stdout.toString()).toBe(`${htmlFile}\n`);
+    const html = readFileSync(htmlFile, "utf8");
+    expect(html).toContain(`Frame: handoff.jpg<br>sha256 ${hash}<br>frame file missing</p>`);
+    expect(html).not.toContain("unreadable");
+
+    chmodSync(frame, 0o000);
+    try {
+      let denied = false;
+      try { readFileSync(frame); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EACCES") throw error;
+        denied = true;
+      }
+      if (denied) checkUnreadable(run(), "EACCES");
+    } finally { chmodSync(frame, 0o600); }
+
+    rmSync(frame);
+    mkdirSync(frame);
+    const directory = run();
+    expect(directory.exitCode).not.toBe(0);
+    expect(directory.stderr.toString()).toContain("EISDIR");
+    expect(directory.stdout.toString()).toBe("");
+    expect(existsSync(htmlFile)).toBeFalse();
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test.each(["snapshot rate limited", "snapshot failed", "not a complete JPEG"])("renders frame failure %s and absent location", (reason) => {

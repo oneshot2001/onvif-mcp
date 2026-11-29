@@ -8,6 +8,8 @@ import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 
 const file = process.argv[2]!;
+// Report unreadable frames after writing the HTML and any requested PDF.
+let unreadableFrame: { code: string; path: string } | undefined;
 const h = JSON.parse(readFileSync(file, "utf8"));
 const esc = (v: unknown) => String(v ?? "—").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]!);
 const rows = (items: any[], cols: string[]) => items.length
@@ -39,9 +41,15 @@ const sceneSection = () => {
   else {
     const sidecar = join(dirname(file), basename(frame.file));
     let state = "frame file missing";
-    if (existsSync(sidecar)) {
+    try {
       const hash = createHash("sha256").update(readFileSync(sidecar)).digest("hex");
       state = hash === frame.sha256 ? "frame file matches the signed hash" : "frame file does not match the signed hash";
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EACCES" || code === "EPERM") {
+        state = "frame file unreadable; not checked against the hash recorded in the handoff";
+        unreadableFrame = { code, path: sidecar };
+      } else if (code !== "ENOENT") throw error;
     }
     frameText = `Frame: ${esc(frame.file)}<br>sha256 ${esc(frame.sha256)}<br>${state}`;
   }
@@ -113,4 +121,8 @@ if (process.argv.includes("--pdf")) {
     rmSync(tmp, { recursive: true, force: true });
   }
   console.log(`${out}.pdf`);
+}
+if (unreadableFrame) {
+  console.error(`render-handoff: frame file unreadable (${unreadableFrame.code}: ${unreadableFrame.path}); its hash was not checked`);
+  process.exitCode = 1;
 }
