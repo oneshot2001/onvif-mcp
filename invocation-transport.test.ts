@@ -415,6 +415,47 @@ test("saved frames: only a curl call that writes a file adds group and other bit
   }
 });
 
+test("saved frames: the curl call that writes a frame adds group and other bits to the umask for every tool that saves one", async () => {
+  const dependencies = {
+    curlRequest, currentInvocationId, currentCommandDigest, accountFor, parseParams, parseSnapshotUri, snapshotPath,
+    camOf: () => accountCamera, passwords: accountPasswords,
+  };
+  const snapshot = new Function(
+    ...Object.keys(dependencies), snapshotCode + "\nreturn snapshot;",
+  )(...Object.values(dependencies));
+  const originalUmask = process.umask.bind(process);
+  const savedUmask = originalUmask(0o022);
+  const readUmask = () => {
+    const mask = originalUmask(0o777);
+    originalUmask(mask);
+    return mask;
+  };
+  const calls: Array<{ output: string; user: string | undefined; mask: number }> = [];
+  const spawn = spyOn(Bun, "spawnSync").mockImplementation(((args: string[], opts: { stdin: Buffer }) => {
+    calls.push({
+      output: args.includes("-o") ? "with -o" : "without -o",
+      user: /^user = "([^:]+):/.exec(opts.stdin.toString())?.[1],
+      mask: readUmask(),
+    });
+    return { exitCode: 0, stdout: Buffer.from("<tt:Uri>https://camera.invalid/snapshot.jpg</tt:Uri>"), stderr: Buffer.alloc(0) };
+  }) as typeof Bun.spawnSync);
+  const outFile = join(tmpdir(), "umask-commission-frame.jpg");
+  try {
+    for (const [tool, user] of [["get_snapshot", "viewer-user"], ["commission_verify", "viewer-user"], ["commission_apply", "root-user"]] as const) {
+      calls.length = 0;
+      expect(await snapshot(tool, "cam", outFile)).toBe(true);
+      expect([tool, calls]).toEqual([tool, [
+        { output: "without -o", user, mask: 0o022 },
+        { output: "with -o", user, mask: 0o077 },
+      ]]);
+      expect(readUmask()).toBe(0o022);
+    }
+  } finally {
+    spawn.mockRestore();
+    originalUmask(savedUmask);
+  }
+});
+
 test("invocations are installed immediately after server creation, before commission registration", () => {
   expect(source).toMatch(/const server = new McpServer\([^\n]+\);\nwithInvocations\(server\);\nregisterCommission\(server,/);
 });

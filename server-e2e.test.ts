@@ -81,6 +81,8 @@ async function startServer(agent: string | undefined, curlExit = 7, cameraOverri
     viewer: { tools: ["get_receipts", "ptz_move"], cameras: ["lobby", "dome"], ptz: { maxStep: 30, maxZoomStep: 5 } },
     ops: { tools: ["list_cameras", "clock_check"], cameras: ["lobby", "hall"] },
     snapper: { tools: ["get_snapshot"], cameras: ["lobby"] },
+    commissioner: { tools: ["commission_verify"], cameras: ["lobby"], config: { groups: ["Image"] } },
+    applier: { tools: ["commission_apply"], cameras: ["lobby"], config: { groups: ["Image"], remediate: true } },
   } }, null, 2) + "\n");
   writeFileSync(join(home, ".claude", "bin", "cred"), `#!/bin/sh\nprintf '%s\\n' '${password}'\n`, { mode: 0o755 });
   const hits = join(dir, "hits");
@@ -311,4 +313,44 @@ test("server e2e: a saved snapshot frame is created without group or other permi
   const verified = Bun.spawnSync([process.execPath, "index.ts", "--verify"], { cwd: server.root, env: server.env });
   expect(verified.exitCode).toBe(0);
   expect(verified.stdout.toString()).toBe("chain OK — 1 receipts, every hash linked + signature valid; 0 handoff signatures valid, heads present\n");
+}, 60_000);
+
+test("server e2e: a commissioning reference frame is created without group or other permission bits under umask 022", async () => {
+  for (const [agent, tool] of [["commissioner", "commission_verify"], ["applier", "commission_apply"]] as const) {
+    const incoming = process.umask(0o022);
+    let server: Awaited<ReturnType<typeof startServer>>;
+    try {
+      server = await startServer(agent, 0);
+    } finally {
+      process.umask(incoming);
+    }
+    mkdirSync(join(server.root, "specs"));
+    writeFileSync(join(server.root, "specs", "e2e-frame.yaml"), 'spec: camspec/0.1\nname: e2e-frame\nparams:\n  Image.I0.Appearance.Rotation: "0"\n');
+    const result = await server.callRaw(tool, { camera: "lobby", spec: "e2e-frame", ...(tool === "commission_apply" ? { approve: true } : {}) });
+    expect(result.isError).not.toBe(true);
+    const handoffPath = JSON.parse(server.texts.at(-1)!).handoff as string;
+    const stem = handoffPath.slice(handoffPath.lastIndexOf("/") + 1, -".json".length);
+    expect(stem).toMatch(/^lobby-\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    const dir = join(realpathSync(server.root), "handoff");
+    expect(realpathSync(handoffPath)).toBe(join(dir, `${stem}.json`));
+    expect(readdirSync(dir).sort()).toEqual([`${stem}.jpg`, `${stem}.json`]);
+    const args = server.argv().trimEnd().split("\n");
+    expect(args.filter((arg) => arg === "-o")).toHaveLength(1);
+    const capture = args[args.indexOf("-o") + 1]!;
+    const captureName = capture.slice(capture.lastIndexOf("/") + 1);
+    expect(captureName).toMatch(/^\.capture-lobby-\d+-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jpg$/);
+    expect(capture).toBe(join(dir, captureName));
+    const frame = join(dir, `${stem}.jpg`);
+    const bytes = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.from("stand-in-frame"), Buffer.from([0xff, 0xd9])]);
+    expect(readFileSync(frame)).toEqual(bytes);
+    const handoffText = readFileSync(handoffPath, "utf8");
+    const handoff = JSON.parse(handoffText);
+    expect(handoff.scene.reference_frame.file).toBe(`${stem}.jpg`);
+    expect(handoff.scene.reference_frame.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));
+    expect([tool, statSync(frame).mode & 0o777]).toEqual([tool, 0o600]);
+    expect(server.stdin().trimEnd().split("\n").every((line) => line === "stdin-ok")).toBe(true);
+    for (const output of [server.argv(), readFileSync(join(server.root, "receipts", "chain.jsonl"), "utf8"), handoffText, JSON.stringify(result)]) {
+      expect(output).not.toContain(password);
+    }
+  }
 }, 60_000);
