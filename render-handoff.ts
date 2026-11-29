@@ -2,10 +2,22 @@
 // usage: bun render-handoff.ts handoff/<file>.json [--pdf]
 import { readFileSync, writeFileSync, existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
+
+function physicalDir(dir: string): string {
+  // The filesystem follows a symlink before `..`; resolve() and Bun's realpathSync
+  // drop <dir>/.. first and can name a different file. chdir follows the filesystem.
+  const cwd = process.cwd();
+  process.chdir(dir);
+  try {
+    return process.cwd();
+  } finally {
+    process.chdir(cwd);
+  }
+}
 
 const file = process.argv[2]!;
 // Report unreadable frames after writing the HTML and any requested PDF.
@@ -39,7 +51,7 @@ const sceneSection = () => {
   let frameText: string;
   if (frame.state === "failed") frameText = esc(frame.reason);
   else {
-    const sidecar = join(dirname(file), basename(frame.file));
+    const sidecar = join(physicalDir(dirname(file)), basename(frame.file));
     let state = "frame file missing";
     try {
       const hash = createHash("sha256").update(readFileSync(sidecar)).digest("hex");
@@ -114,9 +126,10 @@ if (process.argv.includes("--pdf")) {
     .map((entry) => join(cache, entry, "chrome-headless-shell-mac-arm64/chrome-headless-shell"))
     .filter((candidate) => existsSync(candidate)) : []).sort().at(-1);
   if (!bin) throw new Error("chrome-headless-shell not found (bunx playwright install chromium)");
+  const page = join(physicalDir(dirname(`${out}.html`)), basename(`${out}.html`));
   const tmp = mkdtempSync(join(tmpdir(), "render-handoff-"));
   try {
-    execFileSync(bin, ["--no-pdf-header-footer", `--user-data-dir=${tmp}`, "--virtual-time-budget=3000", `--print-to-pdf=${out}.pdf`, pathToFileURL(resolve(`${out}.html`)).href], { stdio: "ignore" });
+    execFileSync(bin, ["--no-pdf-header-footer", `--user-data-dir=${tmp}`, "--virtual-time-budget=3000", `--print-to-pdf=${out}.pdf`, pathToFileURL(page).href], { stdio: "ignore" });
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

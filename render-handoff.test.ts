@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { expect, test } from "bun:test";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -475,6 +475,130 @@ exit ${exitCode}
         expect(existsSync(`${out}.pdf`)).toBeFalse();
         checkNoShellEffects();
       }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("render-handoff pdf: the frame check and the browser use the files beside the handoff when the input path leaves a symlinked directory, and a profile the browser wrote into is removed", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "onvif-render-symlink-")));
+  try {
+    const emptyPath = join(root, "empty-path");
+    const site = join(root, "archive/site");
+    const jobs = join(root, "jobs");
+    mkdirSync(emptyPath);
+    mkdirSync(join(site, "run"), { recursive: true });
+    mkdirSync(jobs);
+    symlinkSync(join(site, "run"), join(jobs, "current"));
+    const bytes = readFileSync(join(import.meta.dir, "fixtures/scene/synthetic-8x8.jpg"));
+    const hash = createHash("sha256").update(bytes).digest("hex");
+    writeFileSync(join(site, "h.json"), JSON.stringify({ ...fixture, scene: {
+      reference_frame: { file: "h.jpg", sha256: hash }, ptz_position: null, location: null,
+    } }));
+    writeFileSync(join(site, "h.jpg"), bytes);
+    const changed = Buffer.from(bytes);
+    changed[10] = changed[10]! ^ 1;
+    writeFileSync(join(jobs, "h.jpg"), changed);
+    const older = "<!doctype html><h1>Older stand-in page</h1>\n";
+    writeFileSync(join(jobs, "h.html"), older);
+    const absolute = `${root}/jobs/current/../h.json`;
+    const relative = "jobs/current/../h.json";
+    const htmlFile = join(site, "h.html");
+    const pdfFile = join(site, "h.pdf");
+
+    function browser(name: string, exitCode = 0) {
+      const home = join(root, name);
+      const dir = join(home, "Library/Caches/ms-playwright/chromium_headless_shell-1/chrome-headless-shell-mac-arm64");
+      mkdirSync(dir, { recursive: true });
+      const bin = join(dir, "chrome-headless-shell");
+      writeFileSync(bin, `#!/bin/sh
+printf '%s\\n' "$@" > "$0.argv"
+for arg in "$@"; do
+  case "$arg" in
+    --user-data-dir=*) profile="\${arg#--user-data-dir=}" ;;
+    --print-to-pdf=*) pdf="\${arg#--print-to-pdf=}" ;;
+  esac
+done
+printf '%s' browser-data > "$profile/data" || exit 24
+printf '%s\\n' profile-written >> "$0.argv"
+${exitCode === 0 ? 'printf \'%s\' stand-in-pdf > "$pdf"' : ""}
+exit ${exitCode}
+`, { mode: 0o755 });
+      return { home, bin };
+    }
+    function run(home: string, input: string, pdf = false) {
+      rmSync(htmlFile, { force: true });
+      rmSync(pdfFile, { force: true });
+      const temp = mkdtempSync(join(root, "profiles-"));
+      const result = Bun.spawnSync([process.execPath, join(import.meta.dir, "render-handoff.ts"), input, ...(pdf ? ["--pdf"] : [])], {
+        cwd: root, env: { HOME: home, PATH: emptyPath, TMPDIR: temp }, stdout: "pipe", stderr: "pipe",
+      });
+      return { result, temp };
+    }
+    function checkBrowser(bin: string, temp: string, input: string) {
+      expect(existsSync(`${bin}.argv`)).toBeTrue();
+      const lines = readFileSync(`${bin}.argv`, "utf8").trimEnd().split("\n");
+      const profile = lines[1]!.slice("--user-data-dir=".length);
+      expect(lines).toEqual([
+        "--no-pdf-header-footer", `--user-data-dir=${profile}`, "--virtual-time-budget=3000",
+        `--print-to-pdf=${input.replace(/\.json$/, "")}.pdf`, pathToFileURL(htmlFile).href, "profile-written",
+      ]);
+      expect(profile.startsWith(join(temp, "render-handoff-"))).toBeTrue();
+      expect(existsSync(profile)).toBeFalse();
+      expect(readdirSync(temp)).toEqual([]);
+    }
+    function checkHtml(matches: boolean) {
+      const html = readFileSync(htmlFile, "utf8");
+      expect(html).toContain("<h1>Camera commissioning handoff");
+      expect(html).toContain(`Frame: h.jpg<br>sha256 ${hash}<br>frame file ${matches ? "matches" : "does not match"} the signed hash</p>`);
+      expect(readFileSync(join(jobs, "h.html"), "utf8")).toBe(older);
+      expect(existsSync(join(jobs, "h.pdf"))).toBeFalse();
+    }
+    function checkSuccess(result: ReturnType<typeof run>["result"], input: string, pdf = false) {
+      const out = input.replace(/\.json$/, "");
+      expect(result.stderr.toString()).toBe("");
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.toString()).toBe(`${out}.html\n${pdf ? `${out}.pdf\n` : ""}`);
+      if (pdf) expect(existsSync(pdfFile) && readFileSync(pdfFile, "utf8")).toBe("stand-in-pdf");
+      else expect(existsSync(pdfFile)).toBeFalse();
+    }
+
+    const successful = browser("absolute-home");
+    const relativeBrowser = browser("relative-home");
+    const failing = browser("failing-home", 23);
+    for (const [input, standIn, succeeds] of [
+      [absolute, successful, true], [relative, relativeBrowser, true], [absolute, failing, false],
+    ] as const) {
+      const { result, temp } = run(standIn.home, input, true);
+      checkBrowser(standIn.bin, temp, input);
+      checkHtml(true);
+      if (succeeds) checkSuccess(result, input, true);
+      else {
+        expect(result.exitCode).not.toBe(0);
+        expect(result.stdout.toString()).toBe(`${input.replace(/\.json$/, "")}.html\n`);
+        expect(existsSync(pdfFile)).toBeFalse();
+      }
+    }
+
+    for (const input of [absolute, relative]) {
+      checkSuccess(run(successful.home, input).result, input);
+      checkHtml(true);
+    }
+    changed[11] = changed[11]! ^ 1;
+    writeFileSync(join(site, "h.jpg"), changed);
+    for (const input of [absolute, relative]) {
+      checkSuccess(run(successful.home, input).result, input);
+      checkHtml(false);
+    }
+
+    writeFileSync(join(jobs, "h.jpg"), bytes);
+    for (const pdf of [false, true]) {
+      if (pdf) rmSync(`${successful.bin}.argv`);
+      const { result, temp } = run(successful.home, absolute, pdf);
+      checkSuccess(result, absolute, pdf);
+      checkHtml(false);
+      if (pdf) checkBrowser(successful.bin, temp, absolute);
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
