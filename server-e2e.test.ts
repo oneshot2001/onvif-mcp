@@ -83,6 +83,7 @@ async function startServer(agent: string | undefined, curlExit = 7, cameraOverri
     snapper: { tools: ["get_snapshot"], cameras: ["lobby"] },
     commissioner: { tools: ["commission_verify"], cameras: ["lobby"], config: { groups: ["Image"] } },
     applier: { tools: ["commission_apply"], cameras: ["lobby"], config: { groups: ["Image"], remediate: true } },
+    configurer: { tools: ["config_baseline", "config_drift", "config_remediate", "commission_plan", "commission_apply", "commission_verify"], cameras: ["lobby"], config: { groups: ["Image"], remediate: true } },
   } }, null, 2) + "\n");
   writeFileSync(join(home, ".claude", "bin", "cred"), `#!/bin/sh\nprintf '%s\\n' '${password}'\n`, { mode: 0o755 });
   const hits = join(dir, "hits");
@@ -353,4 +354,127 @@ test("server e2e: a commissioning reference frame is created without group or ot
       expect(output).not.toContain(password);
     }
   }
+}, 60_000);
+
+test("server e2e: config and commissioning tools send the stand-in password on curl stdin only and write it to no tool text, receipt or file", async () => {
+  const server = await startServer("configurer", 0);
+  const sha256 = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+  const policyPath = join(server.root, "policy.json");
+  const policyBytes = readFileSync(policyPath);
+  const policyDigest = sha256(policyBytes);
+  writeFileSync(policyPath, Buffer.concat([policyBytes, Buffer.from(" \n")]));
+  expect(sha256(readFileSync(policyPath))).not.toBe(policyDigest);
+
+  const dir = join(server.root, "..");
+  const bin = join(dir, "bin");
+  const param = "Image.I0.Appearance.Rotation";
+  const valueFile = join(dir, "rotation");
+  writeFileSync(valueFile, "0");
+  copyFileSync(join(bin, "curl"), join(bin, "curl-base"));
+  writeFileSync(join(bin, "curl"), `#!/bin/sh
+bin='${bin.replace(/'/g, "'\\''")}'
+value_file='${valueFile.replace(/'/g, "'\\''")}'
+url=''
+for arg do
+  case "$arg" in http*) url="$arg" ;; esac
+done
+case "$url" in
+  'http://lobby.invalid/axis-cgi/param.cgi?action=update&${param}='*)
+    "$bin/curl-base" "$@" > /dev/null
+    result=$?
+    printf '%s' "\${url##*=}" > "$value_file"
+    printf '%s\\n' OK
+    exit "$result" ;;
+  'http://lobby.invalid/axis-cgi/param.cgi?action=list&group=Image'|'http://lobby.invalid/axis-cgi/param.cgi?action=list&group=${param}')
+    "$bin/curl-base" "$@" > /dev/null
+    result=$?
+    printf 'root.${param}=%s\\n' "$(cat "$value_file")"
+    exit "$result" ;;
+  *) exec "$bin/curl-base" "$@" ;;
+esac
+`, { mode: 0o755 });
+
+  const list = "/axis-cgi/param.cgi?action=list&group=Image";
+  const listParam = `/axis-cgi/param.cgi?action=list&group=${param}`;
+  const update = (value: string) => `/axis-cgi/param.cgi?action=update&${param}=${value}`;
+  const metadata = "/axis-cgi/param.cgi?action=list&group=Brand.ProdShortName,Brand.ProdFullName,Brand.ProdNbr,Properties.Firmware.Version,Properties.System.SerialNumber";
+  const finish = ["/axis-cgi/time.cgi", "/axis-cgi/ntp.cgi", "/axis-cgi/jpg/image.cgi"];
+  const requests: string[] = [];
+  async function call(tool: string, args: Record<string, unknown>, paths: string[]) {
+    const before = server.hits();
+    const text = await server.call(tool, { camera: "lobby", ...args });
+    const urls = paths.map((path) => `http://lobby.invalid${path}`);
+    expect(server.hits().slice(before.length)).toBe(urls.join("\n") + "\n");
+    requests.push(...urls);
+    return text;
+  }
+  expect(await call("config_baseline", {}, [list])).toMatch(/^baselined lobby: 1 params sha256:[0-9a-f]{64}$/);
+  writeFileSync(valueFile, "90");
+  const summary = "drift: 1 changed, 0 added, 0 removed";
+  expect(await call("config_drift", {}, [list])).toEndWith(summary);
+  expect(await call("config_remediate", { param, approve: true }, [listParam, update("0"), listParam]))
+    .toBe(`remediated ${param}: "90" → "0"`);
+  expect(readFileSync(valueFile, "utf8")).toBe("0");
+
+  mkdirSync(join(server.root, "specs"));
+  const specPath = join(server.root, "specs", "e2e-canary.yaml");
+  writeFileSync(specPath, `spec: camspec/0.1\nname: e2e-canary\nparams:\n  ${param}: "180"\n`);
+  const plan = JSON.parse(await call("commission_plan", { spec: "e2e-canary" }, [metadata, list]));
+  expect(plan.diff).toEqual([{ param, current: "0", desired: "180" }]);
+  const applied = JSON.parse(await call("commission_apply", { spec: "e2e-canary", approve: true }, [metadata, list, update("180"), list, ...finish]));
+  expect([applied.passed, applied.failed, applied.rolled_back]).toEqual([true, [], false]);
+  expect(readFileSync(valueFile, "utf8")).toBe("180");
+  const verified = JSON.parse(await call("commission_verify", { spec: "e2e-canary" }, [metadata, list, list, ...finish]));
+  expect([verified.passed, verified.failed]).toEqual([true, []]);
+  expect(verified.handoff).not.toBe(applied.handoff);
+
+  const handoffPaths: string[] = [applied.handoff, verified.handoff];
+  const handoffBytes = handoffPaths.map((path) => readFileSync(path));
+  const handoffs = handoffBytes.map((bytes) => JSON.parse(bytes.toString("utf8")));
+  expect(handoffs.map((handoff) => handoff.verify)).toEqual([{ passed: true, failed: [] }, { passed: true, failed: [] }]);
+  expect(handoffs.map((handoff) => handoff.applied)).toEqual([[{ param, previous: "0", desired: "180" }], []]);
+  const handoffNames = handoffPaths.map((path) => path.slice(path.lastIndexOf("/") + 1));
+  const chain = server.chain();
+  expect(chain.map((r) => [r.action.tool, r.decision, r.detail])).toEqual([
+    ["config_baseline", "allow", "baselined 1 params"],
+    ["config_drift", "allow", summary],
+    ["config_remediate", "allow", "remediated"],
+    ["commission_plan", "allow", "planned 1 params, 0 presets, and 0 scenarios"],
+    ["commission_apply", "allow", `wrote ${param}`],
+    ["commission_apply", "allow", "verification passed"],
+    ["commission_apply", "allow", `handoff ${handoffNames[0]}`],
+    ["commission_verify", "allow", "verification passed"],
+    ["commission_verify", "allow", `handoff ${handoffNames[1]}`],
+  ]);
+  expect([chain[6].result_sha256, chain[8].result_sha256]).toEqual(handoffBytes.map(sha256));
+  const spec = { name: "e2e-canary", sha256: sha256(readFileSync(specPath)) };
+  expect(handoffs.map((handoff) => [handoff.agent, handoff.policy_sha256, handoff.spec, handoff.receipts])).toEqual([
+    ["configurer", policyDigest, spec, { first_seq: 5, last_seq: 6, chain_head_hash: chain[5].hash }],
+    ["configurer", policyDigest, spec, { first_seq: 8, last_seq: 8, chain_head_hash: chain[7].hash }],
+  ]);
+  expect(server.stdin()).toBe("stdin-ok\n".repeat(requests.length));
+  expect(server.argv().trimEnd().split("\n").filter((arg) => arg.startsWith("http"))).toEqual(requests);
+
+  const files: string[] = [];
+  function collect(relative: string) {
+    for (const entry of readdirSync(join(server.root, relative), { withFileTypes: true })) {
+      const name = join(relative, entry.name);
+      if (entry.isDirectory()) collect(name);
+      else files.push(name);
+    }
+  }
+  for (const directory of ["receipts", "baselines", "handoff", ".keys"]) collect(directory);
+  expect(files).toContain("baselines/lobby.json");
+  expect(files).toContain("receipts/chain.jsonl");
+  expect(files.filter((name) => name.startsWith("handoff/")).sort()).toEqual(
+    handoffNames.flatMap((name) => [`handoff/${name}`, `handoff/${name.replace(/\.json$/, ".jpg")}`]).sort(),
+  );
+  for (const name of handoffNames) expect(name).toMatch(/^lobby-.*\.json$/);
+  expect(JSON.parse(readFileSync(join(server.root, "baselines", "lobby.json"), "utf8")).params).toEqual({ [param]: "0" });
+  const outputs: Array<[string, string]> = [
+    ["argv", server.argv()], ["URLs", server.hits()],
+    ...server.texts.map((text, index): [string, string] => [`tool text ${index}`, text]),
+    ...files.sort().map((name): [string, string] => [name, readFileSync(join(server.root, name), "latin1")]),
+  ];
+  for (const [name, text] of outputs) expect([name, text.includes(password)]).toEqual([name, false]);
 }, 60_000);
