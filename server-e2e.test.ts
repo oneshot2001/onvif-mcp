@@ -85,6 +85,7 @@ async function startServer(agent: string | undefined, curlExit = 7, cameraOverri
     applier: { tools: ["commission_apply"], cameras: ["lobby"], config: { groups: ["Image"], remediate: true } },
     configurer: { tools: ["config_baseline", "config_drift", "config_remediate", "commission_plan", "commission_apply", "commission_verify"], cameras: ["lobby"], config: { groups: ["Image"], remediate: true } },
     budgeted: { tools: ["commission_apply", "commission_verify", "get_snapshot", "ptz_move"], cameras: ["lobby", "dome"], config: { groups: ["Image"], remediate: true }, ptz: { maxStep: 30, maxZoomStep: 5 }, rate: { actuationPerMin: 1, snapshotPerMin: 1 } },
+    presetter: { tools: ["ptz_preset"], cameras: ["dome"], ptz: { maxStep: 30, maxZoomStep: 5 } },
   } }, null, 2) + "\n");
   writeFileSync(join(home, ".claude", "bin", "cred"), `#!/bin/sh\nprintf '%s\\n' '${password}'\n`, { mode: 0o755 });
   const hits = join(dir, "hits");
@@ -555,4 +556,100 @@ esac
   const requests = server.hits().trimEnd().split("\n");
   expect(server.stdin()).toBe("stdin-ok\n".repeat(requests.length));
   expect(server.argv().trimEnd().split("\n").filter((arg) => arg.startsWith("http"))).toEqual(requests);
+}, 60_000);
+
+test("server e2e: device info, AAR device metadata and a commissioning handoff clock read use the account of the calling tool on a camera with accounts", async () => {
+  const accounts = {
+    viewer: { user: "standin-viewer", credKey: "standin-viewer" },
+    operator: { user: "standin-operator", credKey: "standin-operator" },
+  };
+  async function start(agent: string) {
+    const server = await startServer(agent, 0, { lobby: { accounts }, dome: { accounts } });
+    const dir = join(server.root, "..");
+    const bin = join(dir, "bin");
+    writeFileSync(join(dir, "home", ".claude", "bin", "cred"), `#!/bin/sh
+[ "$1" = get ] || exit 1
+case "$2" in
+  standin-camera) printf '%s\\n' standin-camera-password ;;
+  standin-viewer) printf '%s\\n' standin-viewer-password ;;
+  standin-operator) printf '%s\\n' standin-operator-password ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+    copyFileSync(join(bin, "curl"), join(bin, "curl-base"));
+    writeFileSync(join(bin, "curl"), `#!/bin/sh
+bin='${bin.replace(/'/g, "'\\''")}'
+users='${join(dir, "users").replace(/'/g, "'\\''")}'
+url=''
+for arg do
+  case "$arg" in http*) url="$arg" ;; esac
+done
+# Preserve all trailing newlines while checking and forwarding the config.
+input="$(cat; printf '.')"
+user="$(printf '%s' "$input" | sed -n 's/^user = "\\([^:]*\\):.*/\\1/p')"
+case "$user" in
+  standin) password=standin-camera-password ;;
+  standin-viewer) password=standin-viewer-password ;;
+  standin-operator) password=standin-operator-password ;;
+  *) password='' ;;
+esac
+expected="$(printf 'user = "%s:%s"\\n.' "$user" "$password")"
+status=mismatch
+if [ -n "$password" ] && [ "$input" = "$expected" ]; then status=ok; fi
+printf '%s %s %s\\n' "$user" "$url" "$status" >> "$users"
+printf '%s' "\${input%.}" | "$bin/curl-base" "$@"
+`, { mode: 0o755 });
+    // Restart after replacing cred so each tier's startup fetch is exercised.
+    const client = new Client({ name: "server-e2e-accounts", version: "1.0.0" });
+    servers.push({ dir, client });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: ["index.ts"], cwd: server.root, env: server.env }));
+    return {
+      root: server.root,
+      users: () => readFileSync(join(dir, "users"), "utf8").trimEnd().split("\n"),
+      async call(name: string, args: Record<string, unknown> = {}) {
+        const result = await client.callTool({ name, arguments: args });
+        expect(result.isError).not.toBe(true);
+        return (result.content as Array<{ type: string; text?: string }>).filter((part) => part.type === "text").map((part) => part.text).join("\n");
+      },
+    };
+  }
+
+  const ops = await start("ops");
+  await ops.call("list_cameras");
+  expect(ops.users()).toEqual([
+    "standin-viewer http://lobby.invalid/axis-cgi/param.cgi?action=list&group=Brand.ProdShortName,Properties.PTZ.PTZ ok",
+    "standin http://hall.invalid/onvif/services ok",
+  ]);
+
+  const snapper = await start("snapper");
+  await snapper.call("get_snapshot", { camera: "lobby" });
+  expect(snapper.users()).toEqual([
+    "standin-viewer http://lobby.invalid/axis-cgi/param.cgi?action=list&group=Brand.ProdNbr,Properties.Firmware.Version ok",
+    "standin-viewer http://lobby.invalid/axis-cgi/jpg/image.cgi ok",
+  ]);
+
+  const presetter = await start("presetter");
+  await presetter.call("ptz_preset", { camera: "dome", preset: "Home" });
+  expect(presetter.users()[0]).toBe("standin-operator http://dome.invalid/axis-cgi/param.cgi?action=list&group=Brand.ProdNbr,Properties.Firmware.Version ok");
+  for (const line of presetter.users()) expect(line).toMatch(/^standin-operator http:\/\/dome\.invalid\/.* ok$/);
+
+  for (const [agent, tool, user] of [
+    ["commissioner", "commission_verify", "standin-viewer"],
+    ["applier", "commission_apply", "standin"],
+  ] as const) {
+    const server = await start(agent);
+    mkdirSync(join(server.root, "specs"));
+    writeFileSync(join(server.root, "specs", "e2e-account.yaml"), 'spec: camspec/0.1\nname: e2e-account\nparams:\n  Image.I0.Appearance.Rotation: "0"\n');
+    const result = JSON.parse(await server.call(tool, { camera: "lobby", spec: "e2e-account", ...(tool === "commission_apply" ? { approve: true } : {}) }));
+    const handoff = JSON.parse(readFileSync(result.handoff, "utf8"));
+    expect(handoff.clock.state).toBe("ok");
+    expect(server.users().filter((line) => /\/(time|ntp)\.cgi /.test(line))).toEqual([
+      `${user} http://lobby.invalid/axis-cgi/time.cgi ok`,
+      `${user} http://lobby.invalid/axis-cgi/ntp.cgi ok`,
+    ]);
+    for (const line of server.users()) {
+      expect(line).toStartWith(`${user} http://lobby.invalid/`);
+      expect(line).toEndWith(" ok");
+    }
+  }
 }, 60_000);
