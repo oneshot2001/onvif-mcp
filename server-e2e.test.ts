@@ -84,6 +84,7 @@ async function startServer(agent: string | undefined, curlExit = 7, cameraOverri
     commissioner: { tools: ["commission_verify"], cameras: ["lobby"], config: { groups: ["Image"] } },
     applier: { tools: ["commission_apply"], cameras: ["lobby"], config: { groups: ["Image"], remediate: true } },
     configurer: { tools: ["config_baseline", "config_drift", "config_remediate", "commission_plan", "commission_apply", "commission_verify"], cameras: ["lobby"], config: { groups: ["Image"], remediate: true } },
+    budgeted: { tools: ["commission_apply", "commission_verify", "get_snapshot", "ptz_move"], cameras: ["lobby", "dome"], config: { groups: ["Image"], remediate: true }, ptz: { maxStep: 30, maxZoomStep: 5 }, rate: { actuationPerMin: 1, snapshotPerMin: 1 } },
   } }, null, 2) + "\n");
   writeFileSync(join(home, ".claude", "bin", "cred"), `#!/bin/sh\nprintf '%s\\n' '${password}'\n`, { mode: 0o755 });
   const hits = join(dir, "hits");
@@ -477,4 +478,81 @@ esac
     ...files.sort().map((name): [string, string] => [name, readFileSync(join(server.root, name), "latin1")]),
   ];
   for (const [name, text] of outputs) expect([name, text.includes(password)]).toEqual([name, false]);
+}, 60_000);
+
+test("server e2e: an approved commission_apply spends the actuation budget and a handoff reference frame spends the snapshot budget", async () => {
+  const server = await startServer("budgeted", 0);
+  const dir = join(server.root, "..");
+  const bin = join(dir, "bin");
+  const param = "Image.I0.Appearance.Rotation";
+  const valueFile = join(dir, "rotation");
+  writeFileSync(valueFile, "0");
+  copyFileSync(join(bin, "curl"), join(bin, "curl-base"));
+  writeFileSync(join(bin, "curl"), `#!/bin/sh
+bin='${bin.replace(/'/g, "'\\''")}'
+value_file='${valueFile.replace(/'/g, "'\\''")}'
+url=''
+for arg do
+  case "$arg" in http*) url="$arg" ;; esac
+done
+case "$url" in
+  'http://lobby.invalid/axis-cgi/param.cgi?action=update&${param}='*)
+    "$bin/curl-base" "$@" > /dev/null
+    result=$?
+    printf '%s' "\${url##*=}" > "$value_file"
+    printf '%s\\n' OK
+    exit "$result" ;;
+  'http://lobby.invalid/axis-cgi/param.cgi?action=list&group=Image')
+    "$bin/curl-base" "$@" > /dev/null
+    result=$?
+    printf 'root.${param}=%s\\n' "$(cat "$value_file")"
+    exit "$result" ;;
+  *) exec "$bin/curl-base" "$@" ;;
+esac
+`, { mode: 0o755 });
+
+  mkdirSync(join(server.root, "specs"));
+  for (const [name, value] of [["e2e-budget", "180"], ["e2e-budget-90", "90"]]) {
+    writeFileSync(join(server.root, "specs", `${name}.yaml`), `spec: camspec/0.1\nname: ${name}\nparams:\n  ${param}: "${value}"\n`);
+  }
+  const frameUrl = "http://lobby.invalid/axis-cgi/jpg/image.cgi";
+  const writesAndFrames = (hits: string) => hits.trimEnd().split("\n").filter((url) =>
+    url.includes("action=update") || url.includes("/com/ptz.cgi") || url === frameUrl,
+  );
+
+  const applied = JSON.parse(await server.call("commission_apply", { camera: "lobby", spec: "e2e-budget", approve: true }));
+  expect([applied.passed, applied.failed]).toEqual([true, []]);
+  expect(readFileSync(valueFile, "utf8")).toBe("180");
+  expect(writesAndFrames(server.hits())).toEqual([
+    `http://lobby.invalid/axis-cgi/param.cgi?action=update&${param}=180`,
+    frameUrl,
+  ]);
+  const handoff = JSON.parse(readFileSync(applied.handoff, "utf8"));
+  expect(handoff.scene.reference_frame.file).toMatch(/^lobby-.*\.jpg$/);
+
+  const beforeTools = server.hits();
+  expect(await server.call("ptz_move", { camera: "dome", pan: 1 })).toBe("DENIED: rate limit: 1/min for actuation");
+  expect(await server.call("get_snapshot", { camera: "lobby" })).toStartWith("DENIED: rate limit: 1/min for snapshot\naar-bundle: ");
+  expect(server.hits()).toBe(beforeTools);
+
+  const beforeDeniedApply = server.hits();
+  expect(await server.call("commission_apply", { camera: "lobby", spec: "e2e-budget-90", approve: true }))
+    .toBe("DENIED: rate limit: 1/min for actuation");
+  expect(readFileSync(valueFile, "utf8")).toBe("180");
+  expect(writesAndFrames(server.hits().slice(beforeDeniedApply.length))).toEqual([]);
+
+  const beforeVerify = server.hits();
+  const verified = JSON.parse(await server.call("commission_verify", { camera: "lobby", spec: "e2e-budget" }));
+  expect([verified.passed, verified.failed]).toEqual([true, []]);
+  expect(server.hits().slice(beforeVerify.length)).not.toContain("image.cgi");
+  const verifiedHandoff = JSON.parse(readFileSync(verified.handoff, "utf8"));
+  expect(verifiedHandoff.scene.reference_frame).toEqual({ state: "failed", reason: "snapshot rate limited" });
+  expect(server.chain().filter((r) => r.decision === "deny").map((r) => [r.action.tool, r.detail])).toEqual([
+    ["ptz_move", "rate limit: 1/min for actuation"],
+    ["get_snapshot", "rate limit: 1/min for snapshot"],
+    ["commission_apply", "rate limit: 1/min for actuation"],
+  ]);
+  const requests = server.hits().trimEnd().split("\n");
+  expect(server.stdin()).toBe("stdin-ok\n".repeat(requests.length));
+  expect(server.argv().trimEnd().split("\n").filter((arg) => arg.startsWith("http"))).toEqual(requests);
 }, 60_000);
