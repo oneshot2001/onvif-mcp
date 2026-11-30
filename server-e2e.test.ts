@@ -6,6 +6,18 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SERVER_INSTRUCTIONS } from "./server-instructions";
+import { ElicitRequestSchema, type ElicitRequest, type ElicitResult } from "@modelcontextprotocol/sdk/types.js";
+
+type Elicit = (request: ElicitRequest["params"]) => ElicitResult;
+// Stands in for the person: types the camera id the form asks for.
+const typeCameraId: Elicit = (request) => ({ action: "accept", content: { camera: /^Type (\S+) to confirm$/.exec(String((request as unknown as { requestedSchema: { properties: { camera: { description: string } } } }).requestedSchema.properties.camera.description))![1]! } });
+
+// A client that can show a form (null = a headless client without the elicitation capability).
+function confirmingClient(name: string, elicit: Elicit | null, asked: string[]) {
+  const client = new Client({ name, version: "1.0.0" }, elicit === null ? {} : { capabilities: { elicitation: { form: {} } } });
+  if (elicit !== null) client.setRequestHandler(ElicitRequestSchema, async (request) => { asked.push(request.params.message); return elicit(request.params); });
+  return client;
+}
 
 const servers: Array<{ dir: string; client: Client }> = [];
 const password = "standin-password";
@@ -50,9 +62,10 @@ afterEach(async () => {
   }
 });
 
-async function startServer(agent: string | undefined, curlExit = 7, cameraOverrides: Record<string, Record<string, unknown>> = {}) {
+async function startServer(agent: string | undefined, curlExit = 7, cameraOverrides: Record<string, Record<string, unknown>> = {}, elicit: Elicit | null = typeCameraId) {
   const dir = mkdtempSync(join(tmpdir(), "onvif-server-e2e-"));
-  const client = new Client({ name: "server-e2e", version: "1.0.0" });
+  const asked: string[] = [];
+  const client = confirmingClient("server-e2e", elicit, asked);
   servers.push({ dir, client });
   const root = join(dir, "root");
   const home = join(dir, "home");
@@ -100,7 +113,7 @@ async function startServer(agent: string | undefined, curlExit = 7, cameraOverri
     return result;
   }
   return {
-    root, env, texts,
+    root, env, texts, asked,
     instructions: () => client.getInstructions(),
     callRaw,
     hits: () => readFileSync(hits, "utf8"),
@@ -414,7 +427,8 @@ esac
   writeFileSync(valueFile, "90");
   const summary = "drift: 1 changed, 0 added, 0 removed";
   expect(await call("config_drift", {}, [list])).toEndWith(summary);
-  expect(await call("config_remediate", { param, approve: true }, [listParam, update("0"), listParam]))
+  // preview read, re-read after the person confirms, write, read-back
+  expect(await call("config_remediate", { param, approve: true }, [listParam, listParam, update("0"), listParam]))
     .toBe(`remediated ${param}: "90" → "0"`);
   expect(readFileSync(valueFile, "utf8")).toBe("0");
 
@@ -423,7 +437,7 @@ esac
   writeFileSync(specPath, `spec: camspec/0.1\nname: e2e-canary\nparams:\n  ${param}: "180"\n`);
   const plan = JSON.parse(await call("commission_plan", { spec: "e2e-canary" }, [metadata, list]));
   expect(plan.diff).toEqual([{ param, current: "0", desired: "180" }]);
-  const applied = JSON.parse(await call("commission_apply", { spec: "e2e-canary", approve: true }, [metadata, list, update("180"), list, ...finish]));
+  const applied = JSON.parse(await call("commission_apply", { spec: "e2e-canary", approve: true }, [metadata, list, metadata, list, update("180"), list, ...finish]));
   expect([applied.passed, applied.failed, applied.rolled_back]).toEqual([true, [], false]);
   expect(readFileSync(valueFile, "utf8")).toBe("180");
   const verified = JSON.parse(await call("commission_verify", { spec: "e2e-canary" }, [metadata, list, list, ...finish]));
@@ -440,19 +454,23 @@ esac
   expect(chain.map((r) => [r.action.tool, r.decision, r.detail])).toEqual([
     ["config_baseline", "allow", "baselined 1 params"],
     ["config_drift", "allow", summary],
+    ["config_remediate", "allow", `preview: would set ${param}: 90 → 0`],
+    ["config_remediate", "allow", "client-confirmed preview seq 3"],
     ["config_remediate", "allow", "remediated"],
     ["commission_plan", "allow", "planned 1 params, 0 presets, and 0 scenarios"],
+    ["commission_apply", "allow", "preview: 1 params, 0 presets, and 0 scenarios"],
+    ["commission_apply", "allow", "client-confirmed preview seq 7"],
     ["commission_apply", "allow", `wrote ${param}`],
     ["commission_apply", "allow", "verification passed"],
     ["commission_apply", "allow", `handoff ${handoffNames[0]}`],
     ["commission_verify", "allow", "verification passed"],
     ["commission_verify", "allow", `handoff ${handoffNames[1]}`],
   ]);
-  expect([chain[6].result_sha256, chain[8].result_sha256]).toEqual(handoffBytes.map(sha256));
+  expect([chain[10].result_sha256, chain[12].result_sha256]).toEqual(handoffBytes.map(sha256));
   const spec = { name: "e2e-canary", sha256: sha256(readFileSync(specPath)) };
   expect(handoffs.map((handoff) => [handoff.agent, handoff.policy_sha256, handoff.spec, handoff.receipts])).toEqual([
-    ["configurer", policyDigest, spec, { first_seq: 5, last_seq: 6, chain_head_hash: chain[5].hash }],
-    ["configurer", policyDigest, spec, { first_seq: 8, last_seq: 8, chain_head_hash: chain[7].hash }],
+    ["configurer", policyDigest, spec, { first_seq: 7, last_seq: 10, chain_head_hash: chain[9].hash }],
+    ["configurer", policyDigest, spec, { first_seq: 12, last_seq: 12, chain_head_hash: chain[11].hash }],
   ]);
   expect(server.stdin()).toBe("stdin-ok\n".repeat(requests.length));
   expect(server.argv().trimEnd().split("\n").filter((arg) => arg.startsWith("http"))).toEqual(requests);
@@ -600,7 +618,7 @@ printf '%s %s %s\\n' "$user" "$url" "$status" >> "$users"
 printf '%s' "\${input%.}" | "$bin/curl-base" "$@"
 `, { mode: 0o755 });
     // Restart after replacing cred so each tier's startup fetch is exercised.
-    const client = new Client({ name: "server-e2e-accounts", version: "1.0.0" });
+    const client = confirmingClient("server-e2e-accounts", typeCameraId, []);
     servers.push({ dir, client });
     await client.connect(new StdioClientTransport({ command: process.execPath, args: ["index.ts"], cwd: server.root, env: server.env }));
     return {
@@ -653,3 +671,26 @@ printf '%s' "\${input%.}" | "$bin/curl-base" "$@"
     }
   }
 }, 60_000);
+
+test("server e2e: an approved config_remediate reaches the camera only after the person confirms through the client", async () => {
+  const update = "http://lobby.invalid/axis-cgi/param.cgi?action=update&Image.X=1";
+  const outcomes: Array<[string, Elicit | null, RegExp, boolean]> = [
+    ["headless", null, /^DENIED: this client cannot ask the person to confirm/, false],
+    ["declined", () => ({ action: "decline" }), /^DENIED: the person did not confirm \(decline\)$/, false],
+    ["wrong camera", () => ({ action: "accept", content: { camera: "gate" } }), /^DENIED: the confirmation did not name this camera$/, false],
+    ["confirmed", typeCameraId, /^write acked but postcondition FAILED/, true],
+  ];
+  for (const [label, elicit, reply, wrote] of outcomes) {
+    const server = await startServer("configurer", 0, {}, elicit);
+    mkdirSync(join(server.root, "baselines"));
+    writeFileSync(join(server.root, "baselines", "lobby.json"), JSON.stringify({ groups: ["Image"], params: { "Image.X": "1" } }));
+    const result = await server.callRaw("config_remediate", { camera: "lobby", param: "Image.X", approve: true });
+    const text = (result.content as Array<{ text: string }>)[0]!.text;
+    expect([label, text]).toEqual([label, expect.stringMatching(reply)]);
+    expect([label, server.hits().includes(update)]).toEqual([label, wrote]);
+    expect([label, server.asked]).toEqual([label, elicit === null ? [] : ['Set "Image.X" on camera lobby\nfrom: (missing)\nto:   "1" (the saved baseline value)']]);
+    const details = server.chain().map((r: { decision: string; detail: string }) => [r.decision, r.detail]);
+    expect(details[0]).toEqual(["allow", "preview: would set Image.X: (missing) → 1"]);
+    expect(details[1]![0]).toBe(wrote ? "allow" : "deny");
+  }
+});

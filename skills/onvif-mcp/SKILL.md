@@ -47,7 +47,10 @@ the failure to avoid.
    output, get an explicit yes for that camera and that change, then repeat the
    call with `approve: true`. The approved call re-reads the spec, baseline and
    live state, so if anything changed in between, dry-run again. Never set
-   `approve: true` on your own judgment.
+   `approve: true` on your own judgment. The approved call shows the person
+   the exact change and asks them to type the camera id; it writes only after
+   they do, and only if the camera still matches what they saw. A decline, a
+   cancel, or a client that cannot show the form is `DENIED:`.
 5. **Report what the evidence shows, not what the command meant to do.**
    - `remediated …`: the camera read back the target value. For
      `config_remediate` this is the only reply that proves the change.

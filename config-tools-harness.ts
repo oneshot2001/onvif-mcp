@@ -4,11 +4,14 @@ import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { cameraId, paramName } from "./schemas";
+import { expect } from "bun:test";
 import { baselineDenied, configDenied as policyConfigDenied, type Policy } from "./policy-check";
 import { hardDenied } from "./commission";
 import { formatDriftLines } from "./config-drift";
-import { deviceText } from "./device-text";
+import { deviceText, escapeInvisible } from "./device-text";
 import { parseParams } from "./vapix-params";
+import { lockCamera } from "./camera-lock";
+import type { Confirm } from "./confirm";
 
 // Run the actual helpers and registrations without importing index.ts (startup
 // would fetch credentials, touch .keys and connect MCP).
@@ -34,9 +37,10 @@ export function configHarness(root: string, options: {
   writeReply?: { ok: boolean; body: string };
   writeSticks?: boolean;
   onFetch?: () => void;
+  confirm?: Confirm;
 } = {}) {
   const chain: any[][] = [], calls: any[][] = [];
-  const handlers: Record<string, (input: any) => Promise<any>> = {};
+  const handlers: Record<string, (input: any, extra?: any) => Promise<any>> = {};
   const policy: Policy = structuredClone(options.policy ?? { test: {
     tools: ["config_baseline", "config_drift", "config_remediate"], cameras: ["cam"],
     config: { groups: ["Image"], remediate: true },
@@ -46,7 +50,7 @@ export function configHarness(root: string, options: {
   const dependencies = {
     TOOL_HINTS,
     ROOT: root, AGENT: "test", policy, join, createHash, z, cameraId, paramName,
-    baselineDenied, policyConfigDenied, hardDenied, formatDriftLines, deviceText,
+    baselineDenied, policyConfigDenied, hardDenied, formatDriftLines, deviceText, escapeInvisible,
     existsSync: fs.existsSync, statSync: options.statSync ?? fs.statSync,
     readFileSync: options.readFileSync ?? fs.readFileSync,
     mkdirSync: io.mkdirSync, openSync: io.openSync, writeFileSync: io.writeFileSync,
@@ -56,6 +60,12 @@ export function configHarness(root: string, options: {
     rateDenied: options.rateDenied ?? (() => null),
     tierDenied: options.tierDenied ?? (() => null),
     receipt: (...args: any[]) => chain.push(args),
+    lastReceipt: () => ({ seq: chain.length, hash: `hash-${chain.length}` }),
+    lockCamera,
+    confirm: async (camera: string, message: string, relatedRequestId?: unknown) => {
+      calls.push(["confirm", camera, message]);
+      return options.confirm ? options.confirm(camera, message, relatedRequestId as never) : null;
+    },
     server: { tool: (name: string, ...args: any[]) => { const handler = args[args.length - 1]; handlers[name] = handler; } },
     configParams: async (tool: string, camera: string, groups: string[]) => {
       calls.push(["configParams", tool, camera, [...groups]]);
@@ -82,5 +92,23 @@ export function configHarness(root: string, options: {
     dependencies.configParams = readParams;
   }
   new Function(...Object.keys(dependencies), code)(...Object.values(dependencies));
-  return { handlers, chain, calls, configParams: dependencies.configParams };
+  return { handlers, chain, calls, liveParams, configParams: dependencies.configParams };
+}
+
+// What an approved config_remediate records before its write: the preview the person confirms, then the confirmation.
+export function confirmedReceipts(input: { camera: string; param: string; approve?: boolean }, before: string | null, target: string, change = `${input.param}: ${before ?? "(missing)"} → ${target}`) {
+  const binding = createHash("sha256").update(JSON.stringify({ camera: input.camera, param: input.param, before, target })).digest("hex");
+  return [
+    ["config_remediate", input, "allow", `preview: would set ${change}`, binding],
+    ["config_remediate", input, "allow", "client-confirmed preview seq 1"],
+  ];
+}
+
+// The calls an approved config_remediate makes before its write: the preview read, the confirmation, the re-read.
+export function confirmedCalls(camera: string, param: string) {
+  return [
+    ["configParams", "config_remediate", camera, [param]],
+    ["confirm", camera, expect.any(String)],
+    ["configParams", "config_remediate", camera, [param]],
+  ];
 }

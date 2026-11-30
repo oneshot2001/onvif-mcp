@@ -18,7 +18,7 @@ import { snapshotContent } from "./snapshot-content";
 import { parseParams } from "./vapix-params";
 import { parseEventMessage } from "./event-parse";
 import { openEventWebSocket } from "./event-websocket";
-import { deviceText } from "./device-text";
+import { deviceText, escapeInvisible } from "./device-text";
 import { clockCheck, clockReceipt, formatClock } from "./clock";
 import { formatDeviceInfo, parseDeviceMeta, parseSnapshotUri, snapshotPath } from "./device-info";
 import { formatPresetRecall } from "./ptz-output";
@@ -32,6 +32,8 @@ import { keyModeProblem } from "./key-perms";
 import { missingPasswords, unsafeCredentials } from "./creds-check";
 import { makeLimiter } from "./rate-limit";
 import { SERVER_INSTRUCTIONS } from "./server-instructions";
+import { makeConfirm } from "./confirm";
+import { lockCamera } from "./camera-lock";
 import { allowed as policyAllowed, baselineDenied, configDenied as policyConfigDenied, ptzBound, ptzGranted, policyShapeProblem, unknownAgentKey, unknownPolicyCamera, unsafeAgentId, unsafeCameraId, type Policy } from "./policy-check";
 
 const ROOT = import.meta.dir;
@@ -510,7 +512,8 @@ async function emitAar(tool: string, camera: string, actionName: "camera.stream.
 
 const server = new McpServer({ name: "onvif-mcp", version: "0.1.0" }, { instructions: SERVER_INSTRUCTIONS });
 withInvocations(server);
-registerCommission(server, { root: ROOT, agent: AGENT, policy, policyBytes, cameras, privateKey: PRIV, signer, tierDenied, vapix, vapixPost, observeEvents, configParams, parseParams, inGroup, sha256, receipt, lastReceipt, snapshot, checkSnapshot: () => rateDenied("snapshot"), checkActuation: () => rateDenied("actuation"), clockCheck: (tool, camera) => clockCheck(tool, camera, { now: Date.now, vapixPost }) });
+registerCommission(server, { confirm: makeConfirm(server.server), root: ROOT, agent: AGENT, policy, policyBytes, cameras, privateKey: PRIV, signer, tierDenied, vapix, vapixPost, observeEvents, configParams, parseParams, inGroup, sha256, receipt, lastReceipt, snapshot, checkSnapshot: () => rateDenied("snapshot"), checkActuation: () => rateDenied("actuation"), clockCheck: (tool, camera) => clockCheck(tool, camera, { now: Date.now, vapixPost }) });
+const confirm = makeConfirm(server.server);
 
 server.tool("list_cameras", "List cameras this agent may access, with live device info", {}, TOOL_HINTS.list_cameras, async () => {
   const deny = allowed("list_cameras");
@@ -693,7 +696,7 @@ server.tool("config_drift", "Compare live VAPIX parameters with the saved config
 });
 
 server.tool("config_remediate", "Restore one drifted VAPIX parameter to its baseline value",
-  { camera: cameraId, param: paramName, approve: z.boolean().optional() }, TOOL_HINTS.config_remediate, async ({ camera, param, approve }) => {
+  { camera: cameraId, param: paramName, approve: z.boolean().optional().describe("true writes after the person confirms on their own screen; omit for a dry run") }, TOOL_HINTS.config_remediate, async ({ camera, param, approve }, extra) => {
   const params = { camera, param, approve };
   const deny = configDenied("config_remediate", camera, approve) ?? tierDenied("config_remediate", camera) ?? (approve ? rateDenied("actuation") : null);
   if (deny) { receipt("config_remediate", params, "deny", deny); return { content: [{ type: "text", text: `DENIED: ${deny}` }] }; }
@@ -715,6 +718,31 @@ server.tool("config_remediate", "Restore one drifted VAPIX parameter to its base
   const change = `${param}: ${before ?? "(missing)"} → ${target}`;
   const displayChange = `${param}: ${deviceText(before ?? "(missing)")} → ${deviceText(target)}`;
   if (!approve) { receipt("config_remediate", params, "allow", `dry-run: would set ${change}`); return { content: [{ type: "text", text: `would set ${displayChange}` }] }; }
+  // The person confirms the exact change; the camera is re-read under the camera lock before the write.
+  receipt("config_remediate", params, "allow", `preview: would set ${change}`, sha256({ camera, param, before: before ?? null, target }));
+  const previewSeq = lastReceipt().seq;
+  // Exact values: JSON escapes plus visible \uXXXX for invisible code points, never truncated.
+  const shown = (value: string | undefined) => value === undefined ? "(missing)" : escapeInvisible(JSON.stringify(value));
+  const refused = await confirm(camera, `Set ${shown(param)} on camera ${camera}\nfrom: ${shown(before)}\nto:   ${shown(target)} (the saved baseline value)`, extra);
+  if (refused) { receipt("config_remediate", params, "deny", refused); return { content: [{ type: "text", text: `DENIED: ${refused}` }] }; }
+  receipt("config_remediate", params, "allow", `client-confirmed preview seq ${previewSeq}`);
+  const release = await lockCamera(camera);
+  try {
+  // Waiting for the lock lets a cancellation arrive; one that did is a denial (after this, the call runs to completion).
+  if (extra?.signal?.aborted) {
+    const reason = "the call was cancelled while waiting for the camera; nothing written";
+    receipt("config_remediate", params, "deny", reason);
+    return { content: [{ type: "text", text: `DENIED: ${reason}` }] };
+  }
+  const recheck = await configParams("config_remediate", camera, [param]);
+  const rebaseline = readBaseline(file);
+  const stale = !recheck.ok ? "live config re-read failed after confirmation; nothing written"
+    : recheck.params[param] !== before || rebaseline?.params[param] !== target ? `${param} or its baseline changed while waiting for confirmation; nothing written, dry-run again` : null;
+  if (stale) {
+    const reason = stale;
+    receipt("config_remediate", params, "deny", reason);
+    return { content: [{ type: "text", text: `DENIED: ${reason}` }] };
+  }
   const write = await vapix("config_remediate", camera, `/axis-cgi/param.cgi?action=update&${encodeURIComponent(param)}=${encodeURIComponent(target)}`);
   const after = await configParams("config_remediate", camera, [param]);
   if (after.ok && after.params[param] === target) {
@@ -727,6 +755,7 @@ server.tool("config_remediate", "Restore one drifted VAPIX parameter to its base
   const detail = acknowledged ? `write acked but postcondition FAILED (live=${value})` : `write FAILED (live=${value})`;
   receipt("config_remediate", params, "allow", detail, undefined, acknowledged ? "device_acknowledged" : "unknown");
   return { content: [{ type: "text", text: acknowledged ? `write acked but postcondition FAILED (live=${deviceText(value)})` : `write FAILED (live=${deviceText(value)})` }] };
+  } finally { release(); }
 });
 
 server.tool("get_receipts", "Return the caller's last N signed receipts from the chain",

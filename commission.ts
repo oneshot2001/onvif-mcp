@@ -5,6 +5,9 @@ import { cameraId, specRef } from "./schemas";
 import { cameraNotAllowlisted, ptzGranted } from "./policy-check";
 import { deviceText, escapeInvisible } from "./device-text";
 import type { ClockResult } from "./clock";
+import type { RequestId } from "@modelcontextprotocol/sdk/types.js";
+import type { Confirm } from "./confirm";
+import { lockCamera } from "./camera-lock";
 import { createHash, createPublicKey, randomUUID, sign as edSign, verify as edVerify } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join, resolve, sep } from "node:path";
@@ -85,6 +88,8 @@ export type CommissionDeps = {
   snapshot: (tool: string, camera: string, outFile: string) => Promise<boolean>;
   checkSnapshot: () => string | null;
   clockCheck: (tool: string, camera: string) => Promise<ClockResult>;
+  /** Asks the person to confirm an approved write; null = confirmed, else the denial reason. */
+  confirm: Confirm;
 };
 
 export function parsePtzPosition(body: string): PtzPosition | null {
@@ -547,6 +552,38 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
   const scenarioOutput = (scenarios: ScenarioResult[]) => scenarios.map((scenario) => ({ ...scenario, readback_diff: scenario.readback_diff.map((detail) => detail.startsWith("AOA ") ? deviceText(detail) : detail) }));
   const verifyOutput = (verify: { passed: boolean; failed: Failure[] }) => ({ ...verify, failed: verify.failed.map((failure) => failure.param.startsWith("scenario:") && failure.observed?.startsWith("AOA ") ? { ...failure, observed: deviceText(failure.observed) } : failure) });
   const observationOutput = (observation: Observation | null) => observation && ({ ...observation, warnings: observation.warnings.map((warning) => /^(event stream error:|event observation failed:)/.test(warning) ? deviceText(warning) : warning) });
+  // Everything an approval covers: spec bytes, device, the live diff, preset destinations, scenarios, the AOA
+  // configuration a deploy would replace, and the notes and location the signed handoff records.
+  const approvalView = (camera: string, p: Awaited<ReturnType<typeof prepare>>, notes?: string, location?: string) => ({
+    camera, spec_sha256: p.sha256, device: p.cameraMeta, params: p.plan, presets: p.presets,
+    scenarios: p.aoa.plan.map((item) => ({ ...item, spec: p.spec.scenarios.find((scenario) => scenario.name === item.name) })),
+    aoa_config_sha256: p.aoa.config ? d.sha256(p.aoa.config) : null, aoa_warning: p.aoa.warning ?? null,
+    notes: notes ?? null, location: location ?? null,
+  });
+  const confirmText = (camera: string, ref: string, p: Awaited<ReturnType<typeof prepare>>, notes?: string, location?: string) => {
+    // Exact values: JSON escapes plus visible \uXXXX for invisible code points, never truncated.
+    const t = (value: unknown) => escapeInvisible(JSON.stringify(String(value)));
+    const lines = [`Apply camspec ${t(p.spec.name)} (${t(ref)}, sha256 ${p.sha256.slice(0, 12)}) to camera ${camera} (${t(p.cameraMeta.model)}, serial ${t(p.cameraMeta.serial)})`];
+    lines.push(p.plan.length ? "Parameter changes:" : "Parameter changes: none");
+    for (const item of p.plan) lines.push(`- ${t(item.param)}: ${item.current === null ? "(missing)" : t(item.current)} → ${t(item.desired)}`);
+    if (p.presets.length) {
+      lines.push("Presets: the camera will physically move to each position and save it there:");
+      for (const preset of p.presets) lines.push(`- ${t(preset.name)}: pan ${preset.pan}, tilt ${preset.tilt}, zoom ${preset.zoom}`);
+    }
+    if (p.aoa.plan.length) {
+      lines.push("Analytics scenarios to deploy (replaces the camera's AOA configuration with these merged in):");
+      for (const item of p.aoa.plan) {
+        const s = p.spec.scenarios.find((scenario) => scenario.name === item.name)!;
+        lines.push(`- ${t(s.name)} (${s.type}): objects ${s.objects.map(t).join(", ")}; ${"area" in s ? `area ${JSON.stringify(s.area)}` : `line ${JSON.stringify(s.line)}`}`);
+      }
+    }
+    if (p.aoa.warning) lines.push(`Warning: ${p.aoa.warning}`);
+    if (notes !== undefined) lines.push(`Notes for the handoff: ${t(notes)}`);
+    if (location !== undefined) lines.push(`Location for the handoff: ${t(location)}`);
+    if (p.spec.scenarios.length && p.aoa.installed && p.spec.observe.seconds > 0) lines.push(`After the writes the server watches analytics events for ${p.spec.observe.seconds} s; other approved writes to this camera wait until it ends.`);
+    lines.push("If verification fails, the server attempts to roll back parameter and scenario changes; preset moves and saved presets are not rolled back.");
+    return lines.join("\n");
+  };
   const planOutput = (prepared: Awaited<ReturnType<typeof prepare>>) => ({ diff: prepared.plan, presets: prepared.presets, scenarios: prepared.aoa.plan, warnings: prepared.aoa.warning ? [prepared.aoa.warning] : [] });
 
   server.tool("commission_plan", "Plan a camspec against live VAPIX parameters without writes",
@@ -563,18 +600,39 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
   });
 
   server.tool("commission_apply", "Plan or explicitly apply a camspec, verify, and roll back parameters on failure; optional free-text notes recorded in the handoff",
-    { camera: cameraId, spec: specRef, approve: z.boolean(), notes: z.string().max(2000).optional(), location: z.string().max(200).optional() }, TOOL_HINTS.commission_apply, async ({ camera, spec: ref, approve, notes, location }) => {
+    { camera: cameraId, spec: specRef, approve: z.boolean().describe("true writes after the person confirms the plan on their own screen; false is a dry run"), notes: z.string().max(2000).optional(), location: z.string().max(200).optional() }, TOOL_HINTS.commission_apply, async ({ camera, spec: ref, approve, notes, location }, extra?: { requestId?: RequestId; signal?: AbortSignal }) => {
     const params = { camera, spec: ref, approve };
     const reason = denied("commission_apply", camera, approve) ?? (approve ? d.checkActuation() : null);
     if (reason) { d.receipt("commission_apply", params, "deny", reason); return { content: [{ type: "text", text: `DENIED: ${reason}` }] }; }
     const started = new Date().toISOString();
     const firstSeq = d.lastReceipt().seq + 1;
+    let release: (() => void) | undefined;
     try {
-      const p = await prepare("commission_apply", camera, ref, approve);
+      const preview = await prepare("commission_apply", camera, ref, approve);
       if (!approve) {
-        const out = planOutput(p);
-        d.receipt("commission_apply", params, "allow", `dry-run: planned ${p.plan.length} params, ${p.presets.length} presets, and ${p.aoa.plan.length} scenarios`, d.sha256(out));
+        const out = planOutput(preview);
+        d.receipt("commission_apply", params, "allow", `dry-run: planned ${preview.plan.length} params, ${preview.presets.length} presets, and ${preview.aoa.plan.length} scenarios`, d.sha256(out));
         return { content: [{ type: "text", text: jsonOutput(out) }] };
+      }
+      // The person confirms the exact plan; under the camera lock the plan is rebuilt and must match it.
+      const binding = d.sha256(approvalView(camera, preview, notes, location));
+      d.receipt("commission_apply", params, "allow", `preview: ${preview.plan.length} params, ${preview.presets.length} presets, and ${preview.aoa.plan.length} scenarios`, binding);
+      const previewSeq = d.lastReceipt().seq;
+      const refused = await d.confirm(camera, confirmText(camera, ref, preview, notes, location), extra);
+      if (refused) { d.receipt("commission_apply", params, "deny", refused); return { content: [{ type: "text", text: `DENIED: ${refused}` }] }; }
+      d.receipt("commission_apply", params, "allow", `client-confirmed preview seq ${previewSeq}`);
+      release = await lockCamera(camera);
+      // Waiting for the lock lets a cancellation arrive; one that did is a denial (after this, the call runs to completion).
+      if (extra?.signal?.aborted) {
+        const reason = "the call was cancelled while waiting for the camera; nothing written";
+        d.receipt("commission_apply", params, "deny", reason);
+        return { content: [{ type: "text", text: `DENIED: ${reason}` }] };
+      }
+      const p = await prepare("commission_apply", camera, ref, approve);
+      if (d.sha256(approvalView(camera, p, notes, location)) !== binding) {
+        const reason = "the camera or spec changed while waiting for confirmation; nothing written, dry-run again";
+        d.receipt("commission_apply", params, "deny", reason);
+        return { content: [{ type: "text", text: `DENIED: ${reason}` }] };
       }
       const applied: Applied[] = [];
       let writeFailed: Failure | null = null;
@@ -649,7 +707,7 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
       const { file } = await finish("commission_apply", params, started, firstSeq, p, applied, checked.verify, rollback, checked.scenarios, observation, notes, location);
       const out = { ...verifyOutput(checked.verify), rolled_back: rollback?.performed ?? false, rollback_verified: rollback?.verified ?? null, scenarios: scenarioOutput(checked.scenarios), observation: observationOutput(observation), handoff: file };
       return { content: [{ type: "text", text: jsonOutput(out) }] };
-    } catch (e) { return error("commission_apply", params, e); }
+    } catch (e) { return error("commission_apply", params, e); } finally { release?.(); }
   });
 
   server.tool("commission_verify", "Verify live conformance to a camspec and emit a signed handoff; optional free-text notes recorded in the handoff",

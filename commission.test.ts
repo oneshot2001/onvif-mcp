@@ -4,6 +4,7 @@ import { copyFileSync, readdirSync, mkdirSync, mkdtempSync, readFileSync, rmSync
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { parsePtzPosition, readCommissionSpec, registerCommission, verifyHandoffs, type CommissionDeps } from "./commission";
+import { lockCamera } from "./camera-lock";
 import { makeLimiter } from "./rate-limit";
 import { deviceText } from "./device-text";
 import type { ClockResult } from "./clock";
@@ -24,7 +25,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function harness(options: { ptz?: boolean; aoa?: boolean; aoaInstalled?: boolean; checkActuation?: () => string | null; beforeAoaRead?: (read: number) => void; observeEvents?: CommissionDeps["observeEvents"]; snapshot?: CommissionDeps["snapshot"] } = {}) {
+function harness(options: { ptz?: boolean; aoa?: boolean; aoaInstalled?: boolean; checkActuation?: () => string | null; beforeAoaRead?: (read: number) => void; observeEvents?: CommissionDeps["observeEvents"]; snapshot?: CommissionDeps["snapshot"]; confirm?: CommissionDeps["confirm"] } = {}) {
   const root = mkdtempSync(join(tmpdir(), "onvif-commission-"));
   roots.push(root);
   mkdirSync(join(root, "specs"));
@@ -36,6 +37,7 @@ function harness(options: { ptz?: boolean; aoa?: boolean; aoaInstalled?: boolean
   let aoa = { devices: [{ id: 1 }], scenarios: [{ id: 4, name: "keep-me", type: "motion", devices: [{ id: 1 }], triggers: [{ type: "includeArea", vertices: [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5]] }], objectClassifications: [{ type: "vehicle" }] }] };
   let seq = 0;
   let aoaReads = 0;
+  const confirms: Array<{ camera: string; message: string; writes: number; posts: number; receipts: number }> = [];
   const handlers: Record<string, (args: Record<string, unknown>) => Promise<{ content: Array<{ text: string }> }>> = {};
   const server = { tool(name: string, ...args: any[]) { handlers[name] = args[args.length - 1]; } };
   const parseParams = (body: string) => Object.fromEntries(body.trim().split(/\r?\n/).filter(Boolean).map((line) => {
@@ -85,11 +87,15 @@ function harness(options: { ptz?: boolean; aoa?: boolean; aoaInstalled?: boolean
       }
       return { ok: false, body: "" };
     },
+    confirm: async (camera, message, relatedRequestId) => {
+      confirms.push({ camera, message, writes: writes.length, posts: posts.length, receipts: receipts.length });
+      return options.confirm ? options.confirm(camera, message, relatedRequestId) : null;
+    },
     observeEvents: options.observeEvents ?? (async (_tool, _camera, topics) => ({ events: topics.length ? [{ topic: topics[0]!, timestamp: 1_700_000_000_000, message: { data: { active: "1" } } }] : [], warnings: [] })),
   };
   withInvocations(server as never);
   registerCommission(server as never, deps);
-  return { root, state, writes, posts, receipts, presets, handlers, deps, aoa: () => aoa, privateKey, publicKey: publicKey.export({ type: "spki", format: "pem" }).toString() };
+  return { root, state, writes, posts, receipts, presets, handlers, deps, confirms, aoa: () => aoa, privateKey, publicKey: publicKey.export({ type: "spki", format: "pem" }).toString() };
 }
 
 describe("commission handoff evidence", () => {
@@ -285,6 +291,8 @@ describe("commission param gates", () => {
     expect(h.writes).toEqual(["/axis-cgi/param.cgi?action=update&Image.I0.Appearance.Rotation=180"]);
     expect(h.state["Image.I0.Appearance.Rotation"]).toBe("180");
     expect(h.receipts.slice(1)).toEqual([
+      expect.objectContaining({ tool: "commission_apply", decision: "allow", detail: "preview: 1 params, 0 presets, and 0 scenarios" }),
+      expect.objectContaining({ tool: "commission_apply", decision: "allow", detail: "client-confirmed preview seq 2" }),
       expect.objectContaining({ tool: "commission_apply", decision: "allow", detail: "wrote Image.I0.Appearance.Rotation" }),
       expect.objectContaining({ tool: "commission_apply", decision: "allow", detail: "verification passed" }),
       expect.objectContaining({ tool: "commission_apply", decision: "allow", detail: expect.stringMatching(/^handoff cam-.*\.json$/) }),
@@ -542,7 +550,8 @@ describe("commission param.cgi reads", () => {
     expect(JSON.parse(readFileSync(out.handoff, "utf8"))).toMatchObject({
       applied: [{ param: rotation, previous: "0", desired: "180" }], verify: { passed: true, failed: [] },
     });
-    expect(h.reads).toEqual(Array.from({ length: 3 }, () => listCall("commission_apply")));
+    // dry run, preview, re-check after confirmation, verification
+    expect(h.reads).toEqual(Array.from({ length: 4 }, () => listCall("commission_apply")));
   });
 });
 
@@ -649,6 +658,7 @@ observe: { seconds: 0 }
     expect(result.rollback_verified).toBe(true);
     expect(callId).toMatch(/^[0-9a-f]{32}$/);
     expect(h.receipts.map(r => r.detail)).toEqual([
+      "preview: 1 params, 0 presets, and 2 scenarios", "client-confirmed preview seq 1",
       "wrote Image.I0.Appearance.Rotation",
       "deployed scenario lab-motion", "deployed scenario lab-vehicle",
       "rolled back Image.I0.Appearance.Rotation", "restored prior AOA configuration",
@@ -843,7 +853,7 @@ observe: { seconds: 0 }
   test("duplicate AOA scenario name: a duplicate prepended before the write guard refuses deployment", async () => {
     let concurrentConfig: ReturnType<typeof h.aoa> | undefined;
     const h = harness({ beforeAoaRead: (read) => {
-      if (read !== 2) return;
+      if (read !== 3) return;
       const scenarios = h.aoa().scenarios;
       scenarios.unshift({ ...structuredClone(scenarios[0]!), id: 9 });
       concurrentConfig = structuredClone(h.aoa());
@@ -868,7 +878,7 @@ observe: { seconds: 0 }
     const reads: number[] = [];
     const h = harness({ beforeAoaRead: (read) => {
       reads.push(read);
-      if (read !== 3) return;
+      if (read !== 4) return;
       const scenarios = h.aoa().scenarios;
       scenarios.unshift({ ...structuredClone(scenarios.find((scenario) => scenario.name === name)!), id: 9 });
       concurrentConfig = structuredClone(h.aoa());
@@ -884,7 +894,7 @@ observe: { seconds: 0 }
     expect(h.receipts.some((receipt) => receipt.detail === "restored prior AOA configuration")).toBeFalse();
     expect(h.posts.filter((post) => (post as { method: string }).method === "setConfiguration")).toHaveLength(1);
     expect(h.writes).toEqual(["AOA:setConfiguration"]);
-    expect(reads).toEqual([1, 2, 3, 4]);
+    expect(reads).toEqual([1, 2, 3, 4, 5]);
     expect(concurrentConfig).toBeDefined();
     expect(h.aoa()).toEqual(concurrentConfig!);
     const handoff = JSON.parse(readFileSync(out.handoff, "utf8"));
@@ -895,7 +905,7 @@ observe: { seconds: 0 }
     expect(verifyHandoffs(h.root, h.publicKey)).toMatchObject({ count: 1, bad: [] });
   });
 
-  test.each([1, 3])("duplicate AOA scenario name: malformed ids retain precedence on read %s", async (duplicateRead) => {
+  test.each([1, 4])("duplicate AOA scenario name: malformed ids retain precedence on read %s", async (duplicateRead) => {
     const h = harness({ beforeAoaRead: (read) => {
       if (read !== duplicateRead) return;
       const scenarios = h.aoa().scenarios;
@@ -1309,7 +1319,7 @@ observe: { seconds: 0 }
     test.each(["added", "removed", "changed"])(`refuses AOA ${phase} when an unmanaged scenario is %s`, async (change) => {
       let concurrentConfig: ReturnType<typeof h.aoa> | undefined;
       const h = harness({ beforeAoaRead: (read) => {
-        if (read !== (phase === "apply" ? 2 : 4)) return;
+        if (read !== (phase === "apply" ? 3 : 5)) return;
         const scenarios = h.aoa().scenarios;
         if (change === "added") scenarios.push({ ...structuredClone(scenarios[0]!), id: 9, name: "camera-ui" });
         else if (change === "removed") scenarios.splice(0, 1);
@@ -1347,6 +1357,7 @@ observe: { seconds: 0 }
     expect(out).toMatchObject({ passed: false, rolled_back: true, rollback_verified: true });
     expect(h.aoa()).toEqual(snapshot);
     expect(h.posts.map((post) => (post as { method: string }).method)).toEqual([
+      "getSupportedVersions", "getConfiguration", // preview
       "getSupportedVersions", "getConfiguration", "getConfiguration", "setConfiguration",
       "getConfiguration", "getConfiguration", "setConfiguration",
     ]);
@@ -1886,7 +1897,7 @@ test("commission planned-scenario scope: planned scenarios, new and existing, ar
 test("commission planned-scenario scope: an operator edit to an unplanned managed scenario refuses the apply write", async () => {
   let edited: ReturnType<typeof h.aoa> | undefined;
   const h = harness({ beforeAoaRead: (read) => {
-    if (read !== 2) return;
+    if (read !== 3) return;
     Object.assign(h.aoa().scenarios.find((scenario) => scenario.name === "gate-line")!, { filters: [{ type: "timeShort", time: 9 }] });
     edited = structuredClone(h.aoa());
   } });
@@ -1906,7 +1917,7 @@ test("commission planned-scenario scope: an operator edit to an unplanned manage
 test("commission planned-scenario scope: an operator edit to an unplanned managed scenario refuses the rollback write", async () => {
   let edited: ReturnType<typeof h.aoa> | undefined;
   const h = harness({ beforeAoaRead: (read) => {
-    if (read !== 4) return;
+    if (read !== 5) return;
     Object.assign(h.aoa().scenarios.find((scenario) => scenario.name === "gate-line")!, { filters: [{ type: "timeShort", time: 9 }] });
     edited = structuredClone(h.aoa());
   } });
@@ -1927,7 +1938,7 @@ test("commission planned-scenario scope: an operator edit to an unplanned manage
 test("commission planned-scenario scope: an edit to a planned scenario stays exempt from the guard (control)", async () => {
   let edited = false;
   const h = harness({ beforeAoaRead: (read) => {
-    if (read !== 2) return;
+    if (read !== 3) return;
     Object.assign(h.aoa().scenarios.find((scenario) => scenario.name === "gate-line")!, { filters: [{ type: "timeShort", time: 9 }] });
     edited = true;
   } });
@@ -2726,4 +2737,123 @@ test("commission preset read-back: a preset is confirmed by its exact name, not 
     body = "presetposno1=1,Gatehouse\n";
     await verify(false);
   } finally { h.deps.vapix = vapix; }
+});
+
+describe("commission approval asks the person", () => {
+  const yaml = `spec: camspec/0.1
+name: door
+params:
+  Image.I0.Appearance.Rotation: '180'
+presets:
+  Door: { pan: 170, tilt: -40, zoom: 9999 }
+scenarios:
+  - name: door-motion
+    type: motion
+    objects: [human, vehicle]
+    area: [[-0.9,-0.9],[0.9,-0.9],[0.9,0.9],[-0.9,0.9]]
+observe: { seconds: 0 }
+`;
+  const mutating = (path: string) => path.includes("action=update") || path.includes("ptz.cgi?pan=") || path.includes("setserverpresetname=");
+
+  test("the person sees every change, preset destination, scenario and handoff note before anything is sent", async () => {
+    const h = harness({ ptz: true });
+    writeFileSync(join(h.root, "specs/door.yaml"), yaml);
+    const out = JSON.parse((await h.handlers.commission_apply!({ camera: "cam", spec: "door", approve: true, notes: "night install", location: "north gate" })).content[0]!.text);
+    expect(out.passed).toBeTrue();
+    expect(h.confirms).toHaveLength(1);
+    const asked = h.confirms[0]!;
+    expect([asked.camera, asked.writes, asked.posts, asked.receipts]).toEqual(["cam", 0, 2, 1]);
+    expect(h.receipts[0]).toMatchObject({ tool: "commission_apply", decision: "allow", detail: "preview: 1 params, 1 presets, and 1 scenarios" });
+    expect(asked.message.split("\n")).toEqual([
+      expect.stringMatching(/^Apply camspec "door" \("door", sha256 [0-9a-f]{12}\) to camera cam \("AXIS TEST", serial "serial"\)$/),
+      "Parameter changes:",
+      '- "Image.I0.Appearance.Rotation": "0" → "180"',
+      "Presets: the camera will physically move to each position and save it there:",
+      '- "Door": pan 170, tilt -40, zoom 9999',
+      "Analytics scenarios to deploy (replaces the camera's AOA configuration with these merged in):",
+      '- "door-motion" (motion): objects "human", "vehicle"; area [[-0.9,-0.9],[0.9,-0.9],[0.9,0.9],[-0.9,0.9]]',
+      'Notes for the handoff: "night install"',
+      'Location for the handoff: "north gate"',
+      "If verification fails, the server attempts to roll back parameter and scenario changes; preset moves and saved presets are not rolled back.",
+    ]);
+  });
+
+  test.each(["the person did not confirm (decline)", "this client cannot ask the person to confirm (no form elicitation); approved writes need an interactive client"])("a refusal (%s) sends no write, move, preset or scenario and spends no handoff", async (reason) => {
+    const h = harness({ ptz: true, confirm: async () => reason });
+    writeFileSync(join(h.root, "specs/door.yaml"), yaml);
+    const vapix = spyOn(h.deps, "vapix");
+    const result = await h.handlers.commission_apply!({ camera: "cam", spec: "door", approve: true });
+    expect(result.content[0]!.text).toBe(`DENIED: ${reason}`);
+    expect(vapix.mock.calls.map((call) => call[2]).filter(mutating)).toEqual([]);
+    expect(h.posts.map((post) => (post as { method: string }).method)).toEqual(["getSupportedVersions", "getConfiguration"]);
+    expect(h.receipts.map((receipt) => [receipt.decision, receipt.detail])).toEqual([
+      ["allow", "preview: 1 params, 1 presets, and 1 scenarios"], ["deny", reason],
+    ]);
+    expect(readdirSync(h.root)).toEqual(["specs"]);
+  });
+
+  test.each([
+    ["a parameter", (h: ReturnType<typeof harness>) => { h.state["Image.I0.Appearance.Rotation"] = "90"; }],
+    ["the AOA configuration", (h: ReturnType<typeof harness>) => { h.aoa().scenarios[0]!.objectClassifications = [{ type: "human" }]; }],
+    ["the spec file", (h: ReturnType<typeof harness>) => { writeFileSync(join(h.root, "specs/door.yaml"), yaml.replace("[human, vehicle]", "[human]")); }],
+  ] as const)("a change to %s while the person is confirming is denied with nothing sent", async (_label, change) => {
+    const h: ReturnType<typeof harness> = harness({ ptz: true, confirm: async () => { change(h); return null; } });
+    writeFileSync(join(h.root, "specs/door.yaml"), yaml);
+    const vapix = spyOn(h.deps, "vapix");
+    const result = await h.handlers.commission_apply!({ camera: "cam", spec: "door", approve: true });
+    expect(result.content[0]!.text).toBe("DENIED: the camera or spec changed while waiting for confirmation; nothing written, dry-run again");
+    expect(vapix.mock.calls.map((call) => call[2]).filter(mutating)).toEqual([]);
+    expect(h.posts.filter((post) => (post as { method: string }).method === "setConfiguration")).toEqual([]);
+    expect(h.receipts.at(-1)).toMatchObject({ decision: "deny" });
+  });
+
+  test("the form names the event window that holds the camera, and shows hidden characters instead of dropping them", async () => {
+    const h = harness();
+    writeFileSync(join(h.root, "specs/hidden.yaml"), "spec: camspec/0.1\nname: hidden\nparams:\n  Image.I0.Appearance.Rotation: \"18\\u200b0\"\nscenarios:\n  - name: lab-motion\n    type: motion\n    objects: [human]\n    area: [[-0.9,-0.9],[0.9,-0.9],[0.9,0.9]]\nobserve: { seconds: 90 }\n");
+    spyOn(h.deps, "observeEvents").mockResolvedValue({ events: [], warnings: [] });
+    await h.handlers.commission_apply!({ camera: "cam", spec: "hidden", approve: true });
+    const lines = h.confirms[0]!.message.split("\n");
+    expect(lines).toContain('- "Image.I0.Appearance.Rotation": "0" → "18\\u200b0"');
+    expect(lines).toContain("After the writes the server watches analytics events for 90 s; other approved writes to this camera wait until it ends.");
+  });
+
+  test("a spec with no scenarios does not promise an event window", async () => {
+    const h = harness();
+    writeFileSync(join(h.root, "specs/quiet.yaml"), "spec: camspec/0.1\nname: quiet\nparams:\n  Image.I0.Appearance.Rotation: '180'\nobserve: { seconds: 90 }\n");
+    await h.handlers.commission_apply!({ camera: "cam", spec: "quiet", approve: true });
+    expect(h.confirms[0]!.message).not.toContain("watches analytics events");
+  });
+
+  test("a call cancelled while waiting for the camera lock sends nothing", async () => {
+    const cancel = new AbortController();
+    const h = harness({ ptz: true });
+    writeFileSync(join(h.root, "specs/door.yaml"), yaml);
+    const vapix = spyOn(h.deps, "vapix");
+    const held = await lockCamera("cam");
+    const pending = (h.handlers.commission_apply as any)({ camera: "cam", spec: "door", approve: true }, { signal: cancel.signal });
+    while (!h.receipts.some((receipt) => receipt.detail.startsWith("client-confirmed"))) await new Promise((resolve) => setTimeout(resolve, 1));
+    cancel.abort();
+    held();
+    expect((await pending).content[0]!.text).toBe("DENIED: the call was cancelled while waiting for the camera; nothing written");
+    expect(vapix.mock.calls.map((call) => call[2]).filter(mutating)).toEqual([]);
+    expect(h.posts.filter((post) => (post as { method: string }).method === "setConfiguration")).toEqual([]);
+  });
+
+  test("a dry run never asks", async () => {
+    const h = harness({ ptz: true });
+    writeFileSync(join(h.root, "specs/door.yaml"), yaml);
+    await h.handlers.commission_apply!({ camera: "cam", spec: "door", approve: false });
+    await h.handlers.commission_plan!({ camera: "cam", spec: "door" });
+    expect(h.confirms).toEqual([]);
+  });
+
+  test("two confirmed applies to one camera do not overlap between re-check and write", async () => {
+    const h = harness();
+    writeFileSync(join(h.root, "specs/gate.yaml"), "spec: camspec/0.1\nname: gate\nparams:\n  Image.I0.Appearance.Rotation: '180'\n");
+    const results = await Promise.all([1, 2].map(() => h.handlers.commission_apply!({ camera: "cam", spec: "gate", approve: true })));
+    const texts = results.map((result) => result.content[0]!.text);
+    expect(texts.filter((text) => text.startsWith("{"))).toHaveLength(1);
+    expect(texts.filter((text) => text === "DENIED: the camera or spec changed while waiting for confirmation; nothing written, dry-run again")).toHaveLength(1);
+    expect(h.writes).toEqual(["/axis-cgi/param.cgi?action=update&Image.I0.Appearance.Rotation=180"]);
+  });
 });

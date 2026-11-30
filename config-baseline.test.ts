@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { configHarness } from "./config-tools-harness";
+import { configHarness, confirmedCalls, confirmedReceipts } from "./config-tools-harness";
 
 let root: string, file: string;
 beforeEach(() => {
@@ -117,9 +117,9 @@ for (const symlink of [false, true]) {
         expect(h.calls).toEqual([["configParams", tool, "cam", ["Image"]]]);
       } else if (mode === "remediate") {
         expect(output).toEqual({ content: [{ type: "text", text: 'remediated Image.X: "live" → "saved"' }] });
-        expect(h.chain).toEqual([[tool, args, "allow", "remediated", hash("saved"), "device_acknowledged"]]);
+        expect(h.chain).toEqual([...confirmedReceipts(args as { camera: string; param: string }, "live", "saved"), [tool, args, "allow", "remediated", hash("saved"), "device_acknowledged"]]);
         expect(h.calls).toEqual([
-          ["configParams", tool, "cam", ["Image.X"]],
+          ...confirmedCalls("cam", "Image.X"),
           ["vapix", tool, "cam", "/axis-cgi/param.cgi?action=update&Image.X=saved"],
           ["configParams", tool, "cam", ["Image.X"]],
         ]);

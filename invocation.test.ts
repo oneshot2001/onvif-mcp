@@ -27,7 +27,7 @@ test.each(["commission_plan", "commission_apply", "commission_verify", "get_rece
       vapix: unexpected, vapixPost: unexpected, observeEvents: unexpected,
       configParams: unexpected, parseParams: unexpected, inGroup: unexpected,
       sha256: unexpected, receipt: unexpected, lastReceipt: unexpected,
-      checkActuation: unexpected, snapshot: unexpected, checkSnapshot: unexpected, clockCheck: unexpected,
+      checkActuation: unexpected, snapshot: unexpected, checkSnapshot: unexpected, clockCheck: unexpected, confirm: unexpected,
     };
     try {
       withInvocations(server);

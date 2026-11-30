@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { configHarness } from "./config-tools-harness";
+import { configHarness, confirmedCalls, confirmedReceipts } from "./config-tools-harness";
 import type { Policy } from "./policy-check";
 
 let root: string, file: string, policy: Policy;
@@ -126,11 +126,11 @@ test("config gate wiring: granted remediation writes and verifies the baseline v
     { type: "text", text: 'remediated Image.X: "live" → "saved"' },
   ] });
   expect(h.calls).toEqual([
-    ["configParams", "config_remediate", "cam", ["Image.X"]],
+    ...confirmedCalls("cam", "Image.X"),
     ["vapix", "config_remediate", "cam", "/axis-cgi/param.cgi?action=update&Image.X=saved"],
     ["configParams", "config_remediate", "cam", ["Image.X"]],
   ]);
-  expect(h.chain).toEqual([["config_remediate", input, "allow", "remediated",
+  expect(h.chain).toEqual([...confirmedReceipts(input, "live", "saved"), ["config_remediate", input, "allow", "remediated",
     createHash("sha256").update("saved").digest("hex"), "device_acknowledged"]]);
   expect(rateCalls).toEqual(["actuation"]);
 });

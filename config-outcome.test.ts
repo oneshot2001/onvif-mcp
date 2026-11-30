@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { configHarness } from "./config-tools-harness";
+import { configHarness, confirmedCalls, confirmedReceipts } from "./config-tools-harness";
 import type { Policy } from "./policy-check";
 
 let root: string, file: string;
@@ -27,15 +27,15 @@ for (const writeSticks of [false, true]) {
     const output = await h.handlers.config_remediate!(input);
     if (writeSticks) {
       expect(output).toEqual({ content: [{ type: "text", text: 'remediated Image.X: "live" → "saved"' }] });
-      expect(h.chain).toEqual([["config_remediate", input, "allow", "remediated", hash("saved"), "device_acknowledged"]]);
+      expect(h.chain).toEqual([...confirmedReceipts(input, "live", "saved"), ["config_remediate", input, "allow", "remediated", hash("saved"), "device_acknowledged"]]);
     } else {
       expect(output).toEqual({ content: [{ type: "text", text: 'write acked but postcondition FAILED (live="live")' }] });
-      expect(h.chain).toEqual([["config_remediate", input, "allow", "write acked but postcondition FAILED (live=live)",
+      expect(h.chain).toEqual([...confirmedReceipts(input, "live", "saved"), ["config_remediate", input, "allow", "write acked but postcondition FAILED (live=live)",
         undefined, "device_acknowledged"]]);
       expect(JSON.stringify({ output, chain: h.chain })).not.toContain("remediated");
     }
     expect(h.calls).toEqual([
-      ["configParams", "config_remediate", "cam", ["Image.X"]],
+      ...confirmedCalls("cam", "Image.X"),
       ["vapix", "config_remediate", "cam", "/axis-cgi/param.cgi?action=update&Image.X=saved"],
       ["configParams", "config_remediate", "cam", ["Image.X"]],
     ]);
@@ -61,12 +61,13 @@ for (const approve of [false, true]) {
     expect(await h.handlers.config_remediate!(input)).toEqual({ content: [
       { type: "text", text: `${approve ? "remediated" : "would set"} Image.Y: "1" → "saved"` },
     ] });
-    expect(h.chain).toEqual([approve
-      ? ["config_remediate", input, "allow", "remediated", hash("saved"), "device_acknowledged"]
-      : ["config_remediate", input, "allow", "dry-run: would set Image.Y: 1 → saved"]]);
+    expect(h.chain).toEqual(approve
+      ? [...confirmedReceipts(input, "1", "saved"), ["config_remediate", input, "allow", "remediated", hash("saved"), "device_acknowledged"]]
+      : [["config_remediate", input, "allow", "dry-run: would set Image.Y: 1 → saved"]]);
     expect(h.calls).toEqual([
       ["configParams", "config_remediate", "cam", ["Image.Y"]],
       ...(approve ? [
+        ...confirmedCalls("cam", "Image.Y").slice(1),
         ["vapix", "config_remediate", "cam", "/axis-cgi/param.cgi?action=update&Image.Y=saved"],
         ["configParams", "config_remediate", "cam", ["Image.Y"]],
       ] : []),

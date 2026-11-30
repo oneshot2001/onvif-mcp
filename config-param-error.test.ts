@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { configHarness } from "./config-tools-harness";
+import { configHarness, confirmedCalls, confirmedReceipts } from "./config-tools-harness";
 
 let root: string;
 beforeEach(() => {
@@ -25,11 +25,11 @@ for (const [name, writeReply, acknowledged] of [
     const input = { camera: "cam", param: "Image.X", approve: true };
     const output = await h.handlers.config_remediate!(input);
     const label = acknowledged ? "write acked but postcondition FAILED" : "write FAILED";
-    expect(h.chain).toEqual([["config_remediate", input, "allow", `${label} (live=live)`, undefined,
+    expect(h.chain).toEqual([...confirmedReceipts(input, "live", "saved"), ["config_remediate", input, "allow", `${label} (live=live)`, undefined,
       acknowledged ? "device_acknowledged" : "unknown"]]);
     expect(output).toEqual({ content: [{ type: "text", text: `${label} (live="live")` }] });
     expect(h.calls).toEqual([
-      ["configParams", "config_remediate", "cam", ["Image.X"]],
+      ...confirmedCalls("cam", "Image.X"),
       ["vapix", "config_remediate", "cam", "/axis-cgi/param.cgi?action=update&Image.X=saved"],
       ["configParams", "config_remediate", "cam", ["Image.X"]],
     ]);
@@ -46,7 +46,7 @@ for (const [name, writeReply] of [
     expect(await h.handlers.config_remediate!(input)).toEqual({ content: [
       { type: "text", text: 'remediated Image.X: "live" → "saved"' },
     ] });
-    expect(h.chain).toEqual([["config_remediate", input, "allow", "remediated",
+    expect(h.chain).toEqual([...confirmedReceipts(input, "live", "saved"), ["config_remediate", input, "allow", "remediated",
       createHash("sha256").update("saved").digest("hex"), "device_acknowledged"]]);
   });
 }
