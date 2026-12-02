@@ -1,0 +1,15 @@
+# What onvif-mcp is for (decision criteria, 2026-12-02)
+
+Read this when a task leaves a design choice open. It never overrides policy.json, server-instructions.ts, BACKLOG accept lines or any approval gate.
+
+**For:** first, the integrator who commissions cameras and hands the system over; then the security director who approves agent access, and the investigator or analyst who later has to trust the receipts.
+
+**Job:** every tool call that reaches a handler is gated by policy, fails closed, and leaves a signed receipt, policy denials included. Known gap: an action can land and then its receipt fail to write or sign (BACKLOG Receipt FR-B1); that is a bug to close, not a precedent.
+
+**Never:** a VMS, a recorder or an analytics engine; a way around a denial; a claim the evidence doesn't carry.
+
+**Ranked tradeoffs:**
+1. Fail closed beats convenient. An approved write whose confirm form gets no valid answer is DENIED, even under headless `claude -p` (checked 2026-11-30); no bypass flag.
+2. A narrower true claim beats a bigger one. The AAR verifier's "conformant" means wire integrity and binding, not that the body is true; ACL destinations sit outside the owner-only guarantee for new frame files.
+
+**Who decides:** a build mechanic that keeps behaviour is the builder's call. Anything that changes what gets signed, refused or written to a handoff goes to the maintainer. Each ruling becomes a line here, in its own commit.
