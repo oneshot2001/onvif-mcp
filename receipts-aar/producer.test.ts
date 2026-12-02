@@ -531,3 +531,21 @@ test("W2b invocation binding: omitted IDs remain independently random", async ()
   for (const id of ids) expect(id).toMatch(/^[0-9a-f]{32}$/);
   expect(ids[0]).not.toBe(ids[1]);
 });
+
+test("AAR authorization: a policy denial is signed as decision deny and a permitted call as permit, both under the digest of the policy bytes the server evaluated", async () => {
+  const policyBytes = Buffer.from('{\n  "agents": {}\n}\n');
+  const policyProducer = new AarWireProducer(root, "test-agent", policyBytes);
+  const { send, ...denied } = input();
+  const denial = await policyProducer.emit({ ...denied, refusal: "agent has no ptz grant" });
+  const permitted = await policyProducer.emit(input());
+  const digest = toHex(hash(policyBytes));
+  expect(digest).not.toBe(toHex(hash(Buffer.from(policyBytes.toString().trim()))));
+  expect(digest).not.toBe(toHex(hash(new Uint8Array())));
+  const decisions = [denial, permitted].map(result => {
+    const authorization = receipts(result.dir).filter(r => r.kind === "authorization");
+    expect(authorization).toHaveLength(1);
+    const { body } = authorization[0];
+    return [body.decision.decision, toHex(body.decision.policy_set_root)];
+  });
+  expect(decisions).toEqual([["deny", digest], ["permit", digest]]);
+});
