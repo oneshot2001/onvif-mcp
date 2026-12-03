@@ -2857,3 +2857,67 @@ observe: { seconds: 0 }
     expect(h.writes).toEqual(["/axis-cgi/param.cgi?action=update&Image.I0.Appearance.Rotation=180"]);
   });
 });
+
+test("commission preset move failure: a move the camera answers with an Error line is signed as failed, nothing else is sent to any camera, and the signed handoff records the failure", async () => {
+  const h = harness({ ptz: true });
+  writeFileSync(join(h.root, "specs/dock.yaml"), "spec: camspec/0.1\nname: dock\npresets:\n  Dock: { pan: 10, tilt: -5, zoom: 100 }\n");
+  const requests: string[] = [];
+  const { vapix, vapixPost, clockCheck, snapshot, observeEvents, configParams } = h.deps;
+  h.deps.vapix = async (tool, camera, path) => {
+    requests.push(`${tool} ${camera} GET ${path}`);
+    if (path.includes("/axis-cgi/com/ptz.cgi?pan=")) return { ok: true, body: "PTZ response\nError: move refused" };
+    return vapix(tool, camera, path);
+  };
+  h.deps.vapixPost = async (tool, camera, path, body) => {
+    requests.push(`${tool} ${camera} POST ${path}`);
+    return vapixPost(tool, camera, path, body);
+  };
+  const calls: { clock: string[][]; snapshot: string[][]; observe: string[][]; config: Array<[string, string, string[]]> } = {
+    clock: [], snapshot: [], observe: [], config: [],
+  };
+  h.deps.clockCheck = async (tool, camera) => {
+    calls.clock.push([tool, camera]);
+    return clockCheck(tool, camera);
+  };
+  h.deps.snapshot = async (tool, camera, file) => {
+    calls.snapshot.push([tool, camera]);
+    return snapshot(tool, camera, file);
+  };
+  h.deps.observeEvents = async (tool, camera, topics, seconds) => {
+    calls.observe.push([tool, camera]);
+    return observeEvents(tool, camera, topics, seconds);
+  };
+  h.deps.configParams = async (tool, camera, groups) => {
+    if (groups.length) calls.config.push([tool, camera, [...groups]]);
+    return configParams(tool, camera, groups);
+  };
+
+  const out = JSON.parse((await h.handlers.commission_apply!({ camera: "cam", spec: "dock", approve: true })).content[0]!.text);
+  const failed = [{ param: "preset:Dock", desired: JSON.stringify({ name: "Dock", pan: 10, tilt: -5, zoom: 100 }), observed: null }];
+  const metadata = "commission_apply cam GET /axis-cgi/param.cgi?action=list&group=Brand.ProdShortName,Brand.ProdFullName,Brand.ProdNbr,Properties.Firmware.Version,Properties.System.SerialNumber";
+  const move = "commission_apply cam GET /axis-cgi/com/ptz.cgi?pan=10&tilt=-5&zoom=100";
+  const allowed = [metadata, move, "commission_apply cam GET /axis-cgi/com/ptz.cgi?query=presetposcam", "commission_apply cam GET /axis-cgi/com/ptz.cgi?query=position"];
+  expect([out.passed, out.failed, out.rolled_back, out.rollback_verified]).toEqual([false, failed, false, null]);
+  expect(requests.filter((request) => !allowed.includes(request))).toEqual([]);
+  expect(requests.filter((request) => request === metadata).length).toBe(2);
+  expect(requests.filter((request) => request.includes("/axis-cgi/com/ptz.cgi?pan="))).toEqual([move]);
+  expect(requests.filter((request) => request.includes("setserverpresetname="))).toEqual([]);
+  expect(requests.filter((request) => request.includes(" POST "))).toEqual([]);
+  expect([...h.presets]).toEqual([]);
+  const name = basename(out.handoff);
+  expect(h.receipts.map(({ tool, decision, detail, evidence }) => [tool, decision, detail, evidence])).toEqual([
+    ["commission_apply", "allow", "preview: 0 params, 1 presets, and 0 scenarios", undefined],
+    ["commission_apply", "allow", "client-confirmed preview seq 1", undefined],
+    ["commission_apply", "allow", "move FAILED for preset Dock", "unknown"],
+    ["commission_apply", "allow", "verification FAILED", undefined],
+    ["commission_apply", "allow", `handoff ${name}`, undefined],
+  ]);
+  const handoff = JSON.parse(readFileSync(out.handoff, "utf8"));
+  expect(handoff.verify).toEqual({ passed: false, failed });
+  expect(handoff.applied).toEqual([]);
+  expect(verifyHandoffs(h.root, h.publicKey)).toMatchObject({ count: 1, bad: [] });
+  expect([readdirSync(h.root).sort(), readdirSync(join(h.root, "handoff")).sort()]).toEqual([
+    ["handoff", "specs"], [name.replace(/\.json$/, ".jpg"), name],
+  ]);
+  expect(calls).toEqual({ clock: [["commission_apply", "cam"]], snapshot: [["commission_apply", "cam"]], observe: [], config: [] });
+});
