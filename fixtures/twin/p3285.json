@@ -1,0 +1,15 @@
+{
+  "realm": "AXIS_E82725203C16",
+  "params": {
+    "Brand.Brand": "AXIS",
+    "Brand.ProdFullName": "AXIS P3285-LVE Dome Camera",
+    "Brand.ProdNbr": "P3285-LVE",
+    "Brand.ProdShortName": "AXIS P3285-LVE",
+    "Brand.ProdType": "Dome Camera",
+    "Brand.ProdVariant": "10mm",
+    "Brand.WebURL": "http://www.axis.com",
+    "Properties.Firmware.Version": "12.7.61",
+    "ImageSource.I0.Name": "Camera",
+    "Image.I0.Name": "Camera 1"
+  }
+}
