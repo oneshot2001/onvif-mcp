@@ -2921,3 +2921,98 @@ test("commission preset move failure: a move the camera answers with an Error li
   ]);
   expect(calls).toEqual({ clock: [["commission_apply", "cam"]], snapshot: [["commission_apply", "cam"]], observe: [], config: [] });
 });
+
+test("commission approval residual: the form carries the AOA warning, the preview receipt signs the hash of the full approval view, and an undeployable apply sends nothing but its reads to the camera it names", async () => {
+  const yaml = "spec: camspec/0.1\nname: door\nparams:\n  Image.I0.Appearance.Rotation: '180'\nscenarios:\n  - name: door-motion\n    type: motion\n    objects: [human]\n    area: [[-0.9,-0.9],[0.9,-0.9],[0.9,0.9],[-0.9,0.9]]\nobserve: { seconds: 0 }\n";
+  const runs = [];
+  for (const notes of ["night install", "night install", "day install"]) {
+    const h = harness({ aoaInstalled: false });
+    writeFileSync(join(h.root, "specs/door.yaml"), yaml);
+    const requests: string[] = [];
+    const { vapix, vapixPost, clockCheck, snapshot, observeEvents, configParams } = h.deps;
+    h.deps.vapix = async (tool, camera, path) => {
+      requests.push(`${tool} ${camera} GET ${path}`);
+      return vapix(tool, camera, path);
+    };
+    h.deps.vapixPost = async (tool, camera, path, body) => {
+      requests.push(`${tool} ${camera} POST ${path} ${(body as { method?: string }).method}`);
+      return vapixPost(tool, camera, path, body);
+    };
+    const calls: { clock: string[][]; snapshot: string[][]; observe: string[][]; config: Array<[string, string, string[]]> } = {
+      clock: [], snapshot: [], observe: [], config: [],
+    };
+    h.deps.clockCheck = async (tool, camera) => {
+      calls.clock.push([tool, camera]);
+      return clockCheck(tool, camera);
+    };
+    h.deps.snapshot = async (tool, camera, file) => {
+      calls.snapshot.push([tool, camera]);
+      return snapshot(tool, camera, file);
+    };
+    h.deps.observeEvents = async (tool, camera, topics, seconds) => {
+      calls.observe.push([tool, camera]);
+      return observeEvents(tool, camera, topics, seconds);
+    };
+    h.deps.configParams = async (tool, camera, groups) => {
+      if (groups.length) calls.config.push([tool, camera, [...groups]]);
+      return configParams(tool, camera, groups);
+    };
+    const expectedHash = createHash("sha256").update(JSON.stringify({
+      camera: "cam",
+      spec_sha256: createHash("sha256").update(yaml).digest("hex"),
+      device: { id: "cam", model: "AXIS TEST", firmware: "1.2.3", serial: "serial" },
+      params: [{ param: "Image.I0.Appearance.Rotation", current: "0", desired: "180" }],
+      presets: [],
+      scenarios: [],
+      aoa_config_sha256: null,
+      aoa_warning: "AOA application unavailable; scenarios skipped",
+      notes,
+      location: null,
+    })).digest("hex");
+    const out = JSON.parse((await h.handlers.commission_apply!({ camera: "cam", spec: "door", approve: true, notes })).content[0]!.text);
+    runs.push({ h, requests, calls, expectedHash, out });
+  }
+
+  expect(runs[0]!.h.confirms[0]!.message.split("\n")).toEqual([
+    expect.stringMatching(/^Apply camspec "door" \("door", sha256 [0-9a-f]{12}\) to camera cam \("AXIS TEST", serial "serial"\)$/),
+    "Parameter changes:",
+    '- "Image.I0.Appearance.Rotation": "0" → "180"',
+    "Warning: AOA application unavailable; scenarios skipped",
+    'Notes for the handoff: "night install"',
+    "If verification fails, the server attempts to roll back parameter and scenario changes; preset moves and saved presets are not rolled back.",
+  ]);
+  expect(runs[0]!.expectedHash).not.toBe(runs[2]!.expectedHash);
+  expect(runs.map(({ h }) => h.receipts[0]!.resultHash)).toEqual(runs.map(({ expectedHash }) => expectedHash));
+
+  for (const { h, requests, calls, out } of runs) {
+    const metadata = "commission_apply cam GET /axis-cgi/param.cgi?action=list&group=Brand.ProdShortName,Brand.ProdFullName,Brand.ProdNbr,Properties.Firmware.Version,Properties.System.SerialNumber";
+    expect(requests.filter((request) => request.includes(" GET "))).toEqual([metadata, metadata]);
+    const versions = "commission_apply cam POST /local/objectanalytics/control.cgi getSupportedVersions";
+    expect(requests.filter((request) => request.includes(" POST "))).toEqual([versions, versions]);
+    const name = basename(out.handoff);
+    expect(h.receipts.map(({ tool, decision, detail, evidence }) => [tool, decision, detail, evidence])).toEqual([
+      ["commission_apply", "allow", "preview: 1 params, 0 presets, and 0 scenarios", undefined],
+      ["commission_apply", "allow", "client-confirmed preview seq 1", undefined],
+      ["commission_apply", "allow", "verification FAILED", undefined],
+      ["commission_apply", "allow", `handoff ${name}`, undefined],
+    ]);
+    const handoff = JSON.parse(readFileSync(out.handoff, "utf8"));
+    expect(handoff.verify).toEqual({ passed: false, failed: [
+      { param: "scenario:door-motion", desired: JSON.stringify({ name: "door-motion", type: "motion", objects: ["human"], geometry: [[-0.9, -0.9], [0.9, -0.9], [0.9, 0.9], [-0.9, 0.9]] }), observed: null },
+      { param: "Image.I0.Appearance.Rotation", desired: "180", observed: "0" },
+    ] });
+    expect(handoff.applied).toEqual([]);
+    expect(verifyHandoffs(h.root, h.publicKey)).toMatchObject({ count: 1, bad: [] });
+    expect([readdirSync(h.root).sort(), readdirSync(join(h.root, "handoff")).sort()]).toEqual([
+      ["handoff", "specs"], [name.replace(/\.json$/, ".jpg"), name].sort(),
+    ]);
+    expect(calls).toEqual({
+      clock: [["commission_apply", "cam"]], snapshot: [["commission_apply", "cam"]], observe: [],
+      config: [
+        ["commission_apply", "cam", ["Image"]],
+        ["commission_apply", "cam", ["Image"]],
+        ["commission_apply", "cam", ["Image"]],
+      ],
+    });
+  }
+});

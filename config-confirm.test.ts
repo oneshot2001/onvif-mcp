@@ -77,3 +77,25 @@ test("config_remediate approval: a call cancelled while waiting for the camera l
   expect((await pending).content[0].text).toBe("DENIED: the call was cancelled while waiting for the camera; nothing written");
   expect(writes(h.calls)).toEqual([]);
 });
+
+test("config_remediate approval: a re-read that fails after the person confirms a missing value is denied with nothing written", async () => {
+  const { readdirSync, readFileSync } = await import("node:fs");
+  const file = join(root, "baselines", "cam.json");
+  const before = readFileSync(file);
+  const readReply = { ok: true, body: "root.Image.Y=other" };
+  const h = configHarness(root, { readReply, confirm: async () => { readReply.ok = false; return null; } });
+  const result = await h.handlers.config_remediate!(input);
+  expect(result).toEqual({ content: [{ type: "text", text: "DENIED: live config re-read failed after confirmation; nothing written" }] });
+  expect(h.calls.find((call) => call[0] === "confirm")![2]).toBe('Set "Image.X" on camera cam\nfrom: (missing)\nto:   "saved" (the saved baseline value)');
+  expect(writes(h.calls).map((call) => call.slice(1, 4))).toEqual([
+    ["config_remediate", "cam", "/axis-cgi/param.cgi?action=list&group=Image.X"],
+    ["config_remediate", "cam", "/axis-cgi/param.cgi?action=list&group=Image.X"],
+  ]);
+  expect(h.chain.map((row) => [row[0], row[2], row[3]])).toEqual([
+    ["config_remediate", "allow", "preview: would set Image.X: (missing) → saved"],
+    ["config_remediate", "allow", "client-confirmed preview seq 1"],
+    ["config_remediate", "deny", "live config re-read failed after confirmation; nothing written"],
+  ]);
+  expect(readdirSync(join(root, "baselines"))).toEqual(["cam.json"]);
+  expect(readFileSync(file)).toEqual(before);
+});
