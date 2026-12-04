@@ -70,3 +70,28 @@ test("camera lock: writers to one camera run one at a time, other cameras are no
   expect(order).toEqual(["other", "first-done", "second"]);
   (await lockCamera("cam"))();
 });
+
+test("camera lock: a writer that arrives while a queued writer holds the camera waits for it", async () => {
+  const camera = "lock-test-third-writer";
+  const order: string[] = [];
+  const first = await lockCamera(camera);
+  let second: Promise<() => void>;
+  try {
+    second = lockCamera(camera).then((release) => { order.push("second"); return release; });
+  } finally {
+    first();
+  }
+  const releaseSecond = await second;
+  const third = lockCamera(camera).then((release) => { order.push("third"); return release; });
+  let whileSecondHeld: string[];
+  try {
+    await new Promise((resolve) => setImmediate(resolve));
+    whileSecondHeld = [...order];
+    order.push("second-done");
+  } finally {
+    releaseSecond();
+    (await third)();
+  }
+  expect(whileSecondHeld).toEqual(["second"]);
+  expect(order).toEqual(["second", "second-done", "third"]);
+});
