@@ -662,15 +662,20 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
         d.receipt("commission_apply", params, "deny", reason);
         return { content: [{ type: "text", text: `DENIED: ${reason}` }] };
       }
-      const p = await prepare("commission_apply", camera, ref, approve, tracks);
-      // A replayed view the server cannot read under the lock cannot be shown to be the view the person approved.
-      if (p.replay && d.cameras[camera]!.ptz && !p.replay.view.current) {
-        const reason = "PTZ position unreadable, so the replayed view cannot be confirmed; nothing written";
-        d.receipt("commission_apply", params, "deny", reason);
-        return { content: [{ type: "text", text: `DENIED: ${reason}` }] };
+      // Nothing has been written yet, so a plan that can no longer be rebuilt under the lock is a denial
+      // (Matthew 2026-12-03), not a failed allow.
+      let p: Awaited<ReturnType<typeof prepare>>;
+      try { p = await prepare("commission_apply", camera, ref, approve, tracks); } catch (e) {
+        const message = e instanceof Error ? e.message : String(e);
+        if (message.startsWith("DENIED: ")) throw e;
+        const shown = e instanceof ModelMismatchError ? `spec does not apply to model ${deviceText(e.model)}` : message.startsWith("AOA ") ? deviceText(message) : message;
+        d.receipt("commission_apply", params, "deny", `re-check under the camera lock failed: ${message}; nothing written`);
+        return { content: [{ type: "text", text: `DENIED: re-check under the camera lock failed: ${shown}; nothing written, dry-run again` }] };
       }
       if (d.sha256(approvalView(camera, p, notes, location)) !== binding) {
-        const reason = "the camera or spec changed while waiting for confirmation; nothing written, dry-run again";
+        const reason = preview.replay?.view.current && p.replay && !p.replay.view.current
+          ? "PTZ position could not be read under the lock, so the approved view could not be confirmed; nothing written, dry-run again"
+          : "the camera or spec changed while waiting for confirmation; nothing written, dry-run again";
         d.receipt("commission_apply", params, "deny", reason);
         return { content: [{ type: "text", text: `DENIED: ${reason}` }] };
       }

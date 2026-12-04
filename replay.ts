@@ -1,7 +1,7 @@
 // Replay of proposed AOA scenarios over an integrator-supplied track file, before approval.
 // A smoke test over someone else's tracker output, never an accuracy measure (AGENTS.md ruling 2026-12-03).
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { escapeInvisible } from "./device-text";
 import { join, resolve } from "node:path";
 
@@ -18,6 +18,10 @@ export const REPLAY_NOTE = "smoke test: geometric matches of supplied bottom-cen
 
 const TOP = ["tracks", "camera", "view", "source", "from", "to", "items"];
 // At most millisecond fractions, so Date.parse compares windows exactly.
+// Track-file size limit (Matthew 2026-12-03, from measurement): the busiest lab export, Q6325 street, is about
+// 177 KB a day, so 16 MiB holds about three months of it. At 16 MiB a read is about 70 ms and a ten-scenario replay
+// about 140 ms on the Studio, and an approved apply does both twice while the server waits.
+export const MAX_TRACK_BYTES = 16 * 1024 * 1024;
 const ISO = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d{1,3})?(Z|[+-](\d{2}):(\d{2}))$/;
 // File-controlled text in errors and warnings is quoted, never echoed raw.
 const q = (value: unknown) => escapeInvisible(JSON.stringify(String(value)));
@@ -62,10 +66,18 @@ export function readTracks(root: string, ref: string, camera: string): { file: s
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile()) throw new Error(`tracks ${q(ref)} is not a regular file`);
+    if (stat.size > MAX_TRACK_BYTES) throw new Error(`tracks ${q(ref)} is ${stat.size} bytes; the limit is ${MAX_TRACK_BYTES} (16 MiB)`);
     const dirNow = realpathSync(dir);
     const now = lstatSync(join(realDir, name));
     if (dirNow !== realDir || now.ino !== stat.ino || now.dev !== stat.dev) throw new Error(`tracks ${q(ref)} changed while it was opened`);
-    bytes = readFileSync(fd);
+    // Never read more than the limit plus one byte, even if the file grows after the fstat.
+    const buffer = Buffer.alloc(Math.min(stat.size, MAX_TRACK_BYTES) + 1);
+    let length = 0;
+    for (let n; length < buffer.length && (n = readSync(fd, buffer, length, buffer.length - length, length)) > 0;) length += n;
+    if (length > MAX_TRACK_BYTES) throw new Error(`tracks ${q(ref)} grew past the ${MAX_TRACK_BYTES}-byte limit while it was read`);
+    // A size other than the fstat's means the file changed mid-read; hash nothing but a whole, settled file.
+    if (length !== stat.size) throw new Error(`tracks ${q(ref)} changed while it was read`);
+    bytes = buffer.subarray(0, length);
   } finally { closeSync(fd); }
   let raw: unknown;
   try { raw = JSON.parse(bytes.toString()); } catch { throw new Error(`tracks ${q(ref)} is not valid JSON`); }

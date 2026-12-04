@@ -3099,10 +3099,54 @@ describe("commission replay over supplied tracks", () => {
       };
       const res = await h.handlers.commission_apply!({ camera: "cam", spec: "door", approve: true, tracks: "day" });
       expect(res.content[0]!.text).toBe(change === "unreadable"
-        ? "DENIED: PTZ position unreadable, so the replayed view cannot be confirmed; nothing written"
+        ? "DENIED: PTZ position could not be read under the lock, so the approved view could not be confirmed; nothing written, dry-run again"
         : "DENIED: the camera or spec changed while waiting for confirmation; nothing written, dry-run again");
       expect(h.writes).toEqual([]);
       expect(h.receipts.at(-1)!.decision).toBe("deny");
     }
+  });
+});
+
+describe("commission replay rulings 2026-12-03", () => {
+  const spec = "spec: camspec/0.1\nname: door\nscenarios:\n  - name: door-motion\n    type: motion\n    objects: [vehicle]\n    area: [[-0.2,-0.2],[0.2,-0.2],[0.2,0.2],[-0.2,0.2]]\nobserve: { seconds: 0 }\n";
+  const tracks = JSON.stringify({ tracks: "onvif-mcp-tracks/0.1", camera: "cam", view: null, source: "fixture", from: "2026-12-01T00:00:00Z", to: "2026-12-02T00:00:00Z", items: [{ objects: ["vehicle"], points: [[0, 0]] }] });
+  const setup = (position: () => string) => {
+    const h = harness({ ptz: true });
+    mkdirSync(join(h.root, "tracks"));
+    writeFileSync(join(h.root, "specs/door.yaml"), spec);
+    writeFileSync(join(h.root, "tracks/day.json"), tracks);
+    const vapix = h.deps.vapix;
+    h.deps.vapix = async (tool, camera, path) => path.endsWith("query=position") ? { ok: true, body: position() } : vapix(tool, camera, path);
+    return h;
+  };
+
+  test("commission replay ruling: a PTZ position unreadable at both the preview and the lock warns on the form and does not deny", async () => {
+    const h = setup(() => "Error");
+    let form = "";
+    h.deps.confirm = async (_camera, message) => { form = message; return null; };
+    const res = await h.handlers.commission_apply!({ camera: "cam", spec: "door", approve: true, tracks: "day" });
+    expect(form.split("\n")).toContain('Replay warning: PTZ position read failed; the current view is unknown');
+    expect(res.content[0]!.text.startsWith("DENIED")).toBeFalse();
+    expect(h.receipts.filter((r) => r.decision === "deny")).toEqual([]);
+  });
+
+  test("commission replay ruling: a track file that can no longer be read under the lock is a deny with nothing written", async () => {
+    const h = setup(() => "pan=10\ntilt=-5\nzoom=100\n");
+    h.deps.confirm = async () => { rmSync(join(h.root, "tracks/day.json")); return null; };
+    const res = await h.handlers.commission_apply!({ camera: "cam", spec: "door", approve: true, tracks: "day" });
+    expect(res.content[0]!.text).toBe('DENIED: re-check under the camera lock failed: tracks "day" not found; nothing written, dry-run again');
+    expect(h.writes).toEqual([]);
+    expect(h.receipts.at(-1)).toMatchObject({ decision: "deny", detail: 're-check under the camera lock failed: tracks "day" not found; nothing written' });
+  });
+
+  test("commission replay ruling: a track file over 16 MiB is refused before it is read", async () => {
+    const h = setup(() => "pan=10\ntilt=-5\nzoom=100\n");
+    writeFileSync(join(h.root, "tracks/day.json"), Buffer.alloc(16 * 1024 * 1024 + 1, 0x20));
+    const res = await h.handlers.commission_plan!({ camera: "cam", spec: "door", tracks: "day" });
+    expect(res.content[0]!.text).toBe('tracks "day" is 16777217 bytes; the limit is 16777216 (16 MiB)');
+    // Exactly the limit is accepted (valid JSON padded with trailing spaces).
+    const body = Buffer.from(tracks);
+    writeFileSync(join(h.root, "tracks/day.json"), Buffer.concat([body, Buffer.alloc(16 * 1024 * 1024 - body.length, 0x20)]));
+    expect(JSON.parse((await h.handlers.commission_plan!({ camera: "cam", spec: "door", tracks: "day" })).content[0]!.text).replay.track_count).toBe(1);
   });
 });
