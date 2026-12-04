@@ -3150,3 +3150,99 @@ describe("commission replay rulings 2026-12-03", () => {
     expect(JSON.parse((await h.handlers.commission_plan!({ camera: "cam", spec: "door", tracks: "day" })).content[0]!.text).replay.track_count).toBe(1);
   });
 });
+
+test("commission spec and hard-deny gates: an invalid spec or a hard-denied parameter is refused before any camera request, form, handoff or file", async () => {
+  const scenario = "  - name: door-motion\n    type: motion\n    objects: [human]\n    area: [[-0.9,-0.9],[0.9,-0.9],[0.9,0.9],[-0.9,0.9]]\n";
+  const areaError = "scenario 'door-motion' area must contain at least 3 normalized [x,y] points";
+  const cases = [
+    { name: "version", spec: "spec: camspec/0.2\nname: version\nparams:\n  Image.I0.Appearance.Rotation: '180'\n", text: "spec must be 'camspec/0.1'", isError: true },
+    { name: "number", body: "params:\n  Image.I0.Appearance.Rotation: 180\n", text: "params must map parameter names to string values", isError: true },
+    { name: "outside", body: `scenarios:\n${scenario.replace("[0.9,-0.9]", "[1.5,-0.9]")}`, text: areaError, isError: true },
+    { name: "below", body: `scenarios:\n${scenario.replace("[0.9,-0.9]", "[0.9,-1.5]")}`, text: areaError, isError: true },
+    { name: "twice", body: `scenarios:\n${scenario}${scenario}`, text: "duplicate scenario name 'door-motion'", isError: true },
+    { name: "unknown", body: `scenarios:\n${scenario}    color: red\n`, text: "scenario 'door-motion' has unknown key(s): color", isError: true },
+    { name: "remote", body: "params:\n  RemoteService.Enabled: 'yes'\n", text: "DENIED: param 'RemoteService.Enabled' is hard-denied", isError: false },
+    { name: "root", body: "params:\n  Image.I0.RootPath: '/var'\n", text: "DENIED: param 'Image.I0.RootPath' is hard-denied", isError: false },
+  ];
+  const setup = (name: string, spec: string) => {
+    const h = harness();
+    h.deps.policy["claude-main"]!.config!.groups.push("RemoteService");
+    writeFileSync(join(h.root, "specs", `${name}.yaml`), spec);
+    const requests: string[] = [];
+    const helpers = {
+      clock: [] as Array<[string, string]>,
+      snapshot: [] as Array<[string, string]>,
+      observe: [] as Array<[string, string]>,
+      config: [] as Array<[string, string, string[]]>,
+      actuationChecks: 0,
+      snapshotChecks: 0,
+    };
+    const receipts: Array<Parameters<CommissionDeps["receipt"]>> = [];
+    const { vapix, vapixPost, clockCheck, snapshot, observeEvents, configParams, checkActuation, checkSnapshot, receipt } = h.deps;
+    h.deps.vapix = (tool, camera, path) => {
+      requests.push(`${tool} ${camera} GET ${path}`);
+      return vapix(tool, camera, path);
+    };
+    h.deps.vapixPost = (tool, camera, path, body) => {
+      requests.push(`${tool} ${camera} POST ${path} ${(body as { method?: string }).method}`);
+      return vapixPost(tool, camera, path, body);
+    };
+    h.deps.clockCheck = (tool, camera) => {
+      helpers.clock.push([tool, camera]);
+      return clockCheck(tool, camera);
+    };
+    h.deps.snapshot = (tool, camera, file) => {
+      helpers.snapshot.push([tool, camera]);
+      return snapshot(tool, camera, file);
+    };
+    h.deps.observeEvents = (tool, camera, topics, seconds) => {
+      helpers.observe.push([tool, camera]);
+      return observeEvents(tool, camera, topics, seconds);
+    };
+    h.deps.configParams = (tool, camera, groups) => {
+      helpers.config.push([tool, camera, [...groups]]);
+      return configParams(tool, camera, groups);
+    };
+    h.deps.checkActuation = () => {
+      helpers.actuationChecks++;
+      return checkActuation();
+    };
+    h.deps.checkSnapshot = () => {
+      helpers.snapshotChecks++;
+      return checkSnapshot();
+    };
+    h.deps.receipt = (tool, params, decision, detail, resultHash, evidence) => {
+      receipts.push([tool, structuredClone(params), decision, detail, resultHash, evidence]);
+      return receipt(tool, params, decision, detail, resultHash, evidence);
+    };
+    return { h, requests, helpers, receipts };
+  };
+
+  for (const c of cases) {
+    const spec = c.spec ?? `spec: camspec/0.1\nname: ${c.name}\n${c.body}`;
+    const { h, requests, helpers, receipts } = setup(c.name, spec);
+    const params = { camera: "cam", spec: c.name, approve: true };
+    const result = await h.handlers.commission_apply!(params);
+    // Include requests queued by the refusal for the next event-loop turn.
+    await new Promise((resolve) => setImmediate(resolve));
+    const expected = { content: [{ type: "text", text: c.text }], isError: c.isError };
+    expect(result, c.name).toEqual(expected);
+    expect(requests, c.name).toEqual([]);
+    expect(helpers, c.name).toEqual({ clock: [], snapshot: [], observe: [], config: [], actuationChecks: 1, snapshotChecks: 0 });
+    expect(h.confirms, c.name).toEqual([]);
+    expect(receipts, c.name).toEqual([
+      ["commission_apply", params, c.isError ? "allow" : "deny", c.isError ? `FAILED: ${c.text}` : c.text.slice("DENIED: ".length), undefined, undefined],
+    ]);
+    expect([
+      readdirSync(h.root), readdirSync(join(h.root, "specs")), readFileSync(join(h.root, "specs", `${c.name}.yaml`), "utf8"),
+    ], c.name).toEqual([["specs"], [`${c.name}.yaml`], spec]);
+  }
+
+  const { h, requests, helpers } = setup("valid", "spec: camspec/0.1\nname: valid\nparams:\n  Image.I0.Appearance.Rotation: '180'\n");
+  await h.handlers.commission_apply!({ camera: "cam", spec: "valid", approve: false });
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(requests, "valid").toEqual([
+    "commission_apply cam GET /axis-cgi/param.cgi?action=list&group=Brand.ProdShortName,Brand.ProdFullName,Brand.ProdNbr,Properties.Firmware.Version,Properties.System.SerialNumber",
+  ]);
+  expect(helpers, "valid").toEqual({ clock: [], snapshot: [], observe: [], config: [["commission_apply", "cam", ["Image"]]], actuationChecks: 0, snapshotChecks: 0 });
+});
