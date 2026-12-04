@@ -45,3 +45,6 @@ receipts/*.lock
 
 # baseline temporary files (a crashed server can leave one behind)
 baselines/*.tmp
+
+# commission replay track files (integrator data, may be large)
+tracks/

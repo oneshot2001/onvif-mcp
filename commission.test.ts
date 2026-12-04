@@ -3016,3 +3016,93 @@ test("commission approval residual: the form carries the AOA warning, the previe
     });
   }
 });
+
+describe("commission replay over supplied tracks", () => {
+  const spec = (area: string) => `spec: camspec/0.1\nname: door\nscenarios:\n  - name: door-motion\n    type: motion\n    objects: [vehicle]\n    area: ${area}\n  - name: door-line\n    type: crosslinecounting\n    objects: [vehicle]\n    line: [[0,-0.9],[0,0.9]]\nobserve: { seconds: 0 }\n`;
+  const tracks = (camera = "cam", view: unknown = { pan: 10, tilt: -5, zoom: 100 }) => JSON.stringify({ tracks: "onvif-mcp-tracks/0.1", camera, view, source: "fixture", from: "2026-12-01T00:00:00Z", to: "2026-12-02T00:00:00Z", items: [
+    { objects: ["vehicle", "car"], points: [[-0.5, 0], [0.5, 0]] },
+    { objects: ["human"], points: [[0, 0]] },
+  ] });
+  const setup = (options: { area?: string; position?: () => string } = {}) => {
+    const h = harness({ ptz: true });
+    mkdirSync(join(h.root, "tracks"));
+    writeFileSync(join(h.root, "specs/door.yaml"), spec(options.area ?? "[[-0.2,-0.2],[0.2,-0.2],[0.2,0.2],[-0.2,0.2]]"));
+    writeFileSync(join(h.root, "tracks/day.json"), tracks());
+    const requests: string[] = [];
+    const vapix = h.deps.vapix;
+    h.deps.vapix = async (tool, camera, path) => {
+      requests.push(`${tool} ${camera} ${path}`);
+      if (path.endsWith("query=position")) return { ok: true, body: options.position?.() ?? "pan=10\ntilt=-5\nzoom=100\n" };
+      return vapix(tool, camera, path);
+    };
+    return { h, requests };
+  };
+
+  test("commission replay: without tracks the plan has no replay key and reads no PTZ position", async () => {
+    const { h, requests } = setup();
+    const out = JSON.parse((await h.handlers.commission_plan!({ camera: "cam", spec: "door" })).content[0]!.text);
+    expect(Object.keys(out)).toEqual(["diff", "presets", "scenarios", "warnings"]);
+    expect(requests.filter((r) => r.includes("query=position"))).toEqual([]);
+  });
+
+  test("commission replay: the plan carries counts, the spec digest and both views, and its receipt signs them", async () => {
+    const { h, requests } = setup();
+    const out = JSON.parse((await h.handlers.commission_plan!({ camera: "cam", spec: "door", tracks: "day" })).content[0]!.text);
+    expect(out.replay).toEqual({
+      tracks_file: "tracks/day.json", tracks_sha256: createHash("sha256").update(tracks()).digest("hex"),
+      spec_sha256: createHash("sha256").update(spec("[[-0.2,-0.2],[0.2,-0.2],[0.2,0.2],[-0.2,0.2]]")).digest("hex"),
+      source: "fixture", from: "2026-12-01T00:00:00Z", to: "2026-12-02T00:00:00Z", track_count: 2,
+      view: { recorded: { pan: 10, tilt: -5, zoom: 100 }, current: { pan: 10, tilt: -5, zoom: 100 } },
+      scenarios: [
+        { name: "door-motion", type: "motion", eligible: 1, tracks_hit: 1 },
+        { name: "door-line", type: "crosslinecounting", eligible: 1, tracks_crossed: 1, crossings: { left_to_right: 1, right_to_left: 0 } },
+      ],
+      warnings: [], note: "smoke test: geometric matches of supplied bottom-center paths in AOA coordinates; ignores AOA filters, size and time thresholds; inherits the source tracker's breaks and misses; not an accuracy measure",
+    });
+    expect(requests.filter((r) => r.includes("query=position"))).toEqual(["commission_plan cam /axis-cgi/com/ptz.cgi?query=position"]);
+    expect(h.receipts.at(-1)).toMatchObject({ tool: "commission_plan", decision: "allow", resultHash: h.deps.sha256(out) });
+    // A different area with the same counts still changes what the receipt signs.
+    const other = setup({ area: "[[-0.3,-0.3],[0.3,-0.3],[0.3,0.3],[-0.3,0.3]]" });
+    const out2 = JSON.parse((await other.h.handlers.commission_plan!({ camera: "cam", spec: "door", tracks: "day" })).content[0]!.text);
+    expect(out2.replay.scenarios).toEqual(out.replay.scenarios);
+    expect(h.deps.sha256(out2)).not.toBe(h.deps.sha256(out));
+  });
+
+  test("commission replay: tracks recorded for another camera fail the plan with no allow receipt", async () => {
+    const { h } = setup();
+    writeFileSync(join(h.root, "tracks/day.json"), tracks("other"));
+    const res = await h.handlers.commission_plan!({ camera: "cam", spec: "door", tracks: "day" });
+    expect(res.content[0]!.text).toBe('tracks file is for camera "other", not "cam"');
+    expect(h.receipts.map((r) => [r.decision, r.detail])).toEqual([["allow", 'FAILED: tracks file is for camera "other", not "cam"']]);
+  });
+
+  test("commission replay: the approval form shows the replay, and a track file or view change after the preview is denied with nothing written", async () => {
+    const shown = setup();
+    shown.h.deps.confirm = async (camera, message) => { shown.h.confirms.push({ camera, message, writes: 0, posts: 0, receipts: 0 }); return "declined"; };
+    await shown.h.handlers.commission_apply!({ camera: "cam", spec: "door", approve: true, tracks: "day" });
+    expect(shown.h.confirms[0]!.message.split("\n").filter((line) => line.startsWith("Replay") || line.startsWith("- \"door") || line.startsWith("- view"))).toEqual([
+      "- \"door-motion\" (motion): objects \"vehicle\"; area [[-0.2,-0.2],[0.2,-0.2],[0.2,0.2],[-0.2,0.2]]",
+      "- \"door-line\" (crosslinecounting): objects \"vehicle\"; line [[0,-0.9],[0,0.9]]",
+      `Replay over "tracks/day.json" (sha256 ${createHash("sha256").update(tracks()).digest("hex").slice(0, 12)}, source "fixture", "2026-12-01T00:00:00Z" → "2026-12-02T00:00:00Z", 2 tracks), smoke test, not accuracy:`,
+      "- \"door-motion\": 1 of 1 matching tracks touched or entered the area",
+      "- \"door-line\": 1 of 1 matching tracks crossed; 1 left-to-right, 0 right-to-left",
+      "- view: recorded pan 10, tilt -5, zoom 100; now pan 10, tilt -5, zoom 100",
+    ]);
+    // "bytes": the same parsed content re-serialized, so only the file's sha256 differs; "view": the camera moved.
+    for (const change of ["bytes", "view", "unreadable"] as const) {
+      let position = "pan=10\ntilt=-5\nzoom=100\n";
+      const { h } = setup({ position: () => position });
+      h.deps.confirm = async () => {
+        if (change === "bytes") writeFileSync(join(h.root, "tracks/day.json"), JSON.stringify(JSON.parse(tracks()), null, 1));
+        else position = change === "view" ? "pan=12\ntilt=-5\nzoom=100\n" : "Error";
+        return null;
+      };
+      const res = await h.handlers.commission_apply!({ camera: "cam", spec: "door", approve: true, tracks: "day" });
+      expect(res.content[0]!.text).toBe(change === "unreadable"
+        ? "DENIED: PTZ position unreadable, so the replayed view cannot be confirmed; nothing written"
+        : "DENIED: the camera or spec changed while waiting for confirmation; nothing written, dry-run again");
+      expect(h.writes).toEqual([]);
+      expect(h.receipts.at(-1)!.decision).toBe("deny");
+    }
+  });
+});

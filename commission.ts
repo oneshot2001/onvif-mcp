@@ -1,7 +1,8 @@
 import { TOOL_HINTS } from "./tool-hints";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { cameraId, specRef } from "./schemas";
+import { cameraId, specRef, tracksRef } from "./schemas";
+import { readTracks, replay, REPLAY_NOTE } from "./replay";
 import { cameraNotAllowlisted, ptzGranted } from "./policy-check";
 import { deviceText, escapeInvisible } from "./device-text";
 import type { ClockResult } from "./clock";
@@ -327,7 +328,28 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
     const p = d.parseParams(r.body);
     return { id: camera, model: p["Brand.ProdShortName"] ?? p["Brand.ProdFullName"] ?? (p["Brand.ProdNbr"] ? `AXIS ${p["Brand.ProdNbr"]}` : "unknown"), firmware: p["Properties.Firmware.Version"] ?? "unknown", serial: p["Properties.System.SerialNumber"] ?? "unknown" };
   };
-  const prepare = async (tool: string, camera: string, ref: string, approve = false) => {
+  // Optional pre-approval replay of the spec's scenarios over a supplied track file (AGENTS.md ruling 2026-12-03).
+  const replayTracks = async (tool: string, camera: string, loaded: { spec: Spec; sha256: string }, ref: string) => {
+    const t = readTracks(d.root, ref, camera);
+    const r = replay(loaded.spec.scenarios, t.tracks.items);
+    const warnings = [...r.warnings];
+    if (!loaded.spec.scenarios.length) warnings.push("spec has no scenarios to replay");
+    let current: PtzPosition | null = null;
+    if (d.cameras[camera]!.ptz) {
+      try {
+        const reply = await d.vapix(tool, camera, "/axis-cgi/com/ptz.cgi?query=position");
+        current = reply.ok ? parsePtzPosition(reply.body) : null;
+      } catch { current = null; }
+      if (!current) warnings.push("PTZ position read failed; the current view is unknown");
+      if (!t.tracks.view) warnings.push("recorded view unknown; a PTZ camera may have moved since the tracks were captured");
+      if (loaded.spec.presets.length) warnings.push("this apply moves the camera to its presets before deploying scenarios; the replay assumes the recorded view");
+    }
+    return {
+      tracks_file: t.file, tracks_sha256: t.sha256, spec_sha256: loaded.sha256, source: t.tracks.source, from: t.tracks.from, to: t.tracks.to,
+      track_count: t.tracks.items.length, view: { recorded: t.tracks.view, current }, scenarios: r.scenarios, warnings, note: REPLAY_NOTE,
+    };
+  };
+  const prepare = async (tool: string, camera: string, ref: string, approve = false, tracks?: string) => {
     const loaded = readCommissionSpec(d.root, ref);
     const reason = validateParams(loaded.spec);
     if (reason) throw new Error(`DENIED: ${reason}`);
@@ -339,7 +361,8 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
     if (!live.ok) throw new Error("live config fetch failed");
     const plan = Object.entries(loaded.spec.params).filter(([param, desired]) => live.params[param] !== desired).map(([param, desired]) => ({ param, current: live.params[param] ?? null, desired }));
     const aoa = await loadAoa(tool, camera, loaded.spec.scenarios);
-    return { ...loaded, cameraMeta, plan, presets: d.cameras[camera]!.ptz ? loaded.spec.presets : [], aoa };
+    const replayed = tracks === undefined ? null : await replayTracks(tool, camera, loaded, tracks);
+    return { ...loaded, cameraMeta, plan, presets: d.cameras[camera]!.ptz ? loaded.spec.presets : [], aoa, replay: replayed };
   };
   const checkParams = async (tool: string, camera: string, spec: Spec, force = false): Promise<Failure[]> => {
     const groups = [...new Set(Object.keys(spec.params).map((param) => param.split(".")[0]!))];
@@ -559,6 +582,7 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
     scenarios: p.aoa.plan.map((item) => ({ ...item, spec: p.spec.scenarios.find((scenario) => scenario.name === item.name) })),
     aoa_config_sha256: p.aoa.config ? d.sha256(p.aoa.config) : null, aoa_warning: p.aoa.warning ?? null,
     notes: notes ?? null, location: location ?? null,
+    ...(p.replay ? { replay: p.replay } : {}),
   });
   const confirmText = (camera: string, ref: string, p: Awaited<ReturnType<typeof prepare>>, notes?: string, location?: string) => {
     // Exact values: JSON escapes plus visible \uXXXX for invisible code points, never truncated.
@@ -578,21 +602,31 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
       }
     }
     if (p.aoa.warning) lines.push(`Warning: ${p.aoa.warning}`);
+    if (p.replay) {
+      const r = p.replay;
+      lines.push(`Replay over ${t(r.tracks_file)} (sha256 ${r.tracks_sha256.slice(0, 12)}, source ${t(r.source)}, ${t(r.from)} → ${t(r.to)}, ${r.track_count} tracks), smoke test, not accuracy:`);
+      for (const s of r.scenarios) lines.push(s.type === "motion"
+        ? `- ${t(s.name)}: ${s.tracks_hit} of ${s.eligible} matching tracks touched or entered the area`
+        : s.crossings ? `- ${t(s.name)}: ${s.tracks_crossed} of ${s.eligible} matching tracks crossed; ${s.crossings.left_to_right} left-to-right, ${s.crossings.right_to_left} right-to-left`
+        : `- ${t(s.name)}: not replayed`);
+      if (r.view.recorded || r.view.current) lines.push(`- view: recorded ${r.view.recorded ? `pan ${r.view.recorded.pan}, tilt ${r.view.recorded.tilt}, zoom ${r.view.recorded.zoom}` : "unknown"}; now ${r.view.current ? `pan ${r.view.current.pan}, tilt ${r.view.current.tilt}, zoom ${r.view.current.zoom}` : "unknown"}`);
+      for (const warning of r.warnings) lines.push(`Replay warning: ${warning}`); // file and spec text inside is already quoted by replay.ts
+    }
     if (notes !== undefined) lines.push(`Notes for the handoff: ${t(notes)}`);
     if (location !== undefined) lines.push(`Location for the handoff: ${t(location)}`);
     if (p.spec.scenarios.length && p.aoa.installed && p.spec.observe.seconds > 0) lines.push(`After the writes the server watches analytics events for ${p.spec.observe.seconds} s; other approved writes to this camera wait until it ends.`);
     lines.push("If verification fails, the server attempts to roll back parameter and scenario changes; preset moves and saved presets are not rolled back.");
     return lines.join("\n");
   };
-  const planOutput = (prepared: Awaited<ReturnType<typeof prepare>>) => ({ diff: prepared.plan, presets: prepared.presets, scenarios: prepared.aoa.plan, warnings: prepared.aoa.warning ? [prepared.aoa.warning] : [] });
+  const planOutput = (prepared: Awaited<ReturnType<typeof prepare>>) => ({ diff: prepared.plan, presets: prepared.presets, scenarios: prepared.aoa.plan, warnings: prepared.aoa.warning ? [prepared.aoa.warning] : [], ...(prepared.replay ? { replay: prepared.replay } : {}) });
 
   server.tool("commission_plan", "Plan a camspec against live VAPIX parameters without writes",
-    { camera: cameraId, spec: specRef }, TOOL_HINTS.commission_plan, async ({ camera, spec: ref }) => {
-    const params = { camera, spec: ref };
+    { camera: cameraId, spec: specRef, tracks: tracksRef.optional() }, TOOL_HINTS.commission_plan, async ({ camera, spec: ref, tracks }) => {
+    const params = { camera, spec: ref, ...(tracks !== undefined ? { tracks } : {}) };
     const reason = denied("commission_plan", camera);
     if (reason) { d.receipt("commission_plan", params, "deny", reason); return { content: [{ type: "text", text: `DENIED: ${reason}` }] }; }
     try {
-      const p = await prepare("commission_plan", camera, ref);
+      const p = await prepare("commission_plan", camera, ref, false, tracks);
       const out = planOutput(p);
       d.receipt("commission_plan", params, "allow", `planned ${p.plan.length} params, ${p.presets.length} presets, and ${p.aoa.plan.length} scenarios`, d.sha256(out));
       return { content: [{ type: "text", text: jsonOutput(out) }] };
@@ -600,15 +634,15 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
   });
 
   server.tool("commission_apply", "Plan or explicitly apply a camspec, verify, and roll back parameters on failure; optional free-text notes recorded in the handoff",
-    { camera: cameraId, spec: specRef, approve: z.boolean().describe("true writes after the person confirms the plan on their own screen; false is a dry run"), notes: z.string().max(2000).optional(), location: z.string().max(200).optional() }, TOOL_HINTS.commission_apply, async ({ camera, spec: ref, approve, notes, location }, extra?: { requestId?: RequestId; signal?: AbortSignal }) => {
-    const params = { camera, spec: ref, approve };
+    { camera: cameraId, spec: specRef, approve: z.boolean().describe("true writes after the person confirms the plan on their own screen; false is a dry run"), notes: z.string().max(2000).optional(), location: z.string().max(200).optional(), tracks: tracksRef.optional() }, TOOL_HINTS.commission_apply, async ({ camera, spec: ref, approve, notes, location, tracks }, extra?: { requestId?: RequestId; signal?: AbortSignal }) => {
+    const params = { camera, spec: ref, approve, ...(tracks !== undefined ? { tracks } : {}) };
     const reason = denied("commission_apply", camera, approve) ?? (approve ? d.checkActuation() : null);
     if (reason) { d.receipt("commission_apply", params, "deny", reason); return { content: [{ type: "text", text: `DENIED: ${reason}` }] }; }
     const started = new Date().toISOString();
     const firstSeq = d.lastReceipt().seq + 1;
     let release: (() => void) | undefined;
     try {
-      const preview = await prepare("commission_apply", camera, ref, approve);
+      const preview = await prepare("commission_apply", camera, ref, approve, tracks);
       if (!approve) {
         const out = planOutput(preview);
         d.receipt("commission_apply", params, "allow", `dry-run: planned ${preview.plan.length} params, ${preview.presets.length} presets, and ${preview.aoa.plan.length} scenarios`, d.sha256(out));
@@ -628,7 +662,13 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
         d.receipt("commission_apply", params, "deny", reason);
         return { content: [{ type: "text", text: `DENIED: ${reason}` }] };
       }
-      const p = await prepare("commission_apply", camera, ref, approve);
+      const p = await prepare("commission_apply", camera, ref, approve, tracks);
+      // A replayed view the server cannot read under the lock cannot be shown to be the view the person approved.
+      if (p.replay && d.cameras[camera]!.ptz && !p.replay.view.current) {
+        const reason = "PTZ position unreadable, so the replayed view cannot be confirmed; nothing written";
+        d.receipt("commission_apply", params, "deny", reason);
+        return { content: [{ type: "text", text: `DENIED: ${reason}` }] };
+      }
       if (d.sha256(approvalView(camera, p, notes, location)) !== binding) {
         const reason = "the camera or spec changed while waiting for confirmation; nothing written, dry-run again";
         d.receipt("commission_apply", params, "deny", reason);
