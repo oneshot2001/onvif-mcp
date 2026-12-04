@@ -13,3 +13,6 @@ Read this when a task leaves a design choice open. It never overrides policy.jso
 2. A narrower true claim beats a bigger one. The AAR verifier's "conformant" means wire integrity and binding, not that the body is true; ACL destinations sit outside the owner-only guarantee for new frame files.
 
 **Who decides:** a build mechanic that keeps behaviour is the builder's call. Anything that changes what gets signed, refused or written to a handoff goes to the maintainer. Each ruling becomes a line here, in its own commit.
+
+**Rulings:**
+- 2026-12-03, commission replay: `commission_plan`/`commission_apply` may replay a spec's AOA scenarios over an integrator-supplied track file (`tracks/`) before approval. Counts go in the plan receipt and the approval binding, labelled a smoke test, not accuracy. Zero hits warn and never block. The server still never records tracks or runs analytics at runtime, and the handoff schema is unchanged.
