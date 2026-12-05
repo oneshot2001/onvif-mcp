@@ -324,3 +324,17 @@ test("camera ids that could blur a list_cameras line, break a gateway URL or col
   }
   expect(unsafeCameraId({ dome: {}, lobby: {}, Dome: {} })).toBe('cameras.json camera ids "dome" and "Dome" differ only in letter case');
 });
+
+test("PTZ bounds: a fractional step past maxStep or maxZoomStep is denied on each axis and sign, and a fractional step inside them is allowed", () => {
+  const ptz = { maxStep: 30, maxZoomStep: 25 };
+  expect([ptzBound(ptz, 30.25, 0, 0), ptzBound(ptz, -30.25, 0, 0)]).toEqual([
+    "step exceeds policy maxStep 30°", "step exceeds policy maxStep 30°",
+  ]);
+  expect([ptzBound(ptz, 0, 30.25, 0), ptzBound(ptz, 0, -30.25, 0)]).toEqual([
+    "step exceeds policy maxStep 30°", "step exceeds policy maxStep 30°",
+  ]);
+  expect([ptzBound(ptz, 0, 0, 25.25), ptzBound(ptz, 0, 0, -25.25)]).toEqual([
+    "zoom step exceeds policy maxZoomStep 25", "zoom step exceeds policy maxZoomStep 25",
+  ]);
+  expect([ptzBound(ptz, 29.75, -29.75, 24.75), ptzBound(ptz, -29.75, 29.75, -24.75)]).toEqual([null, null]);
+});
