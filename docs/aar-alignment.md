@@ -102,6 +102,12 @@ Honest scope boundary:
   (relative — not in the v0.2 ontology) and `config_*` stay on the draft JSONL chain.
 - **Denials ARE wire-emitted** (2026-08-15) for the two pinned-ontology actions;
   denials of off-ontology tools stay on the draft JSONL chain only.
+  A policy-denial bundle is the operator's record of what was refused, and what it
+  says about the target is kept on purpose (ruled 2026-12-06). Its device metadata
+  holds `not-queried` for manufacturer and firmware. For a configured camera the model
+  is the camera id, its PTZ setting selects the logical target and its protocol selects
+  the adapter. A lookup that finds no entry gives `unknown:<id>`, `fixed-primary` and
+  `vapix`. The model field alone does not prove that the id is in `cameras.json`.
 - **Same-operator disclosures apply (F22):** one process holds every key role
   (per-agent key dirs under `~/.aar-onvif-mcp/<agent>/`, self-issued delegation),
   the anchor log is local, identity is self-asserted. A verdict proves artifact
