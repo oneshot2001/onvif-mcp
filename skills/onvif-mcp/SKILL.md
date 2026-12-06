@@ -60,8 +60,13 @@ the failure to avoid.
    - `move sent to …; request succeeded, position not read back`
      (`ptz_move`) and a preset recall reply: the request went through. Neither
      says where the camera points; the after-frame does. A commissioning apply
-     with presets moves through each one in a single call, so its after-frame
-     shows only the last.
+     with presets takes each preset that is not already stored at the spec
+     position in turn (move, wait, save). An earlier failure in the apply, a
+     move or save that is not acknowledged, or a wait that does not settle
+     stops the remaining presets; whether each stored position matches the
+     spec is checked after all of them. A parameter write, move or save
+     request that throws ends the call with an error and no handoff. Its after-frame shows the view when
+     it was captured, nothing more.
    - `write FAILED (live=…)`, `move failed`, `capture failed`,
      `transport error`: no acknowledgment. The command may still have reached
      the camera before the reply was lost.
@@ -114,9 +119,16 @@ The after-frame is the check.
    object classes; if the person needs to know what a deploy changes, say so
    and stop at the plan.
 2. `commission_apply` with `approve: false`, then, on the person's yes,
-   `approve: true`. On a PTZ camera, an approved spec with presets **physically
-   moves the camera** to each preset position and saves the preset there; say
-   that before asking for the yes. An approved apply needs the agent's
+   `approve: true`. On a PTZ camera, an approved spec with presets can
+   **physically move the camera**: it takes each preset that is not already
+   stored at the spec position in turn (move, wait for the head, save). An
+   earlier failure in the apply, a move or save that is not acknowledged, or
+   a wait that does not settle stops the remaining presets; whether each
+   stored position matches the spec is checked after all of them. A parameter
+   write, move or save request that throws ends the call with an error and no
+   handoff. A preset
+   already stored at the spec position is left alone, with no move. Say that
+   before asking for the yes. An approved apply needs the agent's
    remediation grant (plus `aoa` for scenarios and a ptz grant for presets); if
    the person has said the grant is read-only, deliver the plan and stop.
 3. If verification fails, the server tries to roll back the parameter writes
@@ -133,9 +145,11 @@ The after-frame is the check.
    Never tell the person the camera is "back to how it was"; tell them what
    was read back and what wasn't.
 4. `commission_verify` for the conformance verdict and the signed handoff. A
-   preset check confirms the name exists, not where it points; a failed
-   `preset:<name>` is real (some AXIS firmware acknowledges a preset save
-   without keeping it). Presets are skipped on a non-PTZ camera.
+   preset check compares the position the camera has stored under that name
+   with the spec; it does not recall the preset, so it does not show where the
+   camera ends up. A failed `preset:<name>` is real (some AXIS firmware
+   acknowledges a preset save without keeping it, and a save stores wherever
+   the head is at that moment). Presets are skipped on a non-PTZ camera.
 
 **Clock (VAPIX)**
 `clock_check` reads the camera's clock offset against this host and the
