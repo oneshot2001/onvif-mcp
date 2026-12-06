@@ -207,3 +207,53 @@ test("AAR journal recovery: a record with an unknown event, a malformed string i
   );
   expect(recover(text)).toEqual(["no error", [], text]);
 });
+
+test("AAR journal recovery: an id with trailing or leading characters, an empty envelope, a fractional completion time or a string refusal time is corrupt", () => {
+  const id = "01".repeat(16);
+  const envelope = {
+    invocation_id: id, receipt_id: "02".repeat(32), envelope_cbor: "00",
+    envelope_digest: toHex(hash(new Uint8Array([0]))),
+  };
+  const completion = { event: "dispatch_completed", invocation_id: id, observed_at: 1 };
+  const lines = (...records: unknown[]) => records.map(record => JSON.stringify(record) + "\n").join("");
+  const recover = (text: string) => {
+    writeFileSync(path, text);
+    const warning = spyOn(console, "error").mockImplementation(() => {});
+    let message = "no error";
+    let calls: unknown[][] = [];
+    try {
+      checkAarJournal(path);
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    } finally {
+      calls = warning.mock.calls.map(call => [...call]);
+      warning.mockRestore();
+    }
+    return [message, calls, readFileSync(path, "utf8")];
+  };
+
+  // 1: A valid invocation id with trailing hex characters.
+  let text = lines({ event: "refusal_persisted", invocation_id: id + "ff", observed_at: 1 });
+  expect(recover(text)).toEqual([`aar journal corrupt: invalid invocation_id (${path})`, [], text]);
+
+  // 2: A valid receipt id with an invalid suffix.
+  text = lines({ ...envelope, event: "attempt_envelope", receipt_id: "02".repeat(32) + "x" }, completion);
+  expect(recover(text)).toEqual([`aar journal corrupt: invalid attempt envelope (${path})`, [], text]);
+
+  // 3: A valid receipt id with an invalid prefix.
+  text = lines({ ...envelope, event: "attempt_envelope", receipt_id: "x" + "02".repeat(32) }, completion);
+  expect(recover(text)).toEqual([`aar journal corrupt: invalid attempt envelope (${path})`, [], text]);
+
+  // 4: Empty envelope hex with a matching digest.
+  text = lines({ ...envelope, event: "attempt_envelope", envelope_cbor: "",
+    envelope_digest: toHex(hash(new Uint8Array(0))) }, completion);
+  expect(recover(text)).toEqual([`aar journal corrupt: invalid attempt envelope (${path})`, [], text]);
+
+  // 5: Fractional completion time after a valid attempt.
+  text = lines({ ...envelope, event: "attempt_envelope" }, { ...completion, observed_at: 1.5 });
+  expect(recover(text)).toEqual([`aar journal corrupt: completion without attempt (${path})`, [], text]);
+
+  // 6: String refusal time.
+  text = lines({ event: "refusal_persisted", invocation_id: id, observed_at: "1" });
+  expect(recover(text)).toEqual([`aar journal corrupt: invalid refusal time (${path})`, [], text]);
+});
