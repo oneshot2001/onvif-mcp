@@ -536,7 +536,7 @@ esac
   }
   const frameUrl = "http://lobby.invalid/axis-cgi/jpg/image.cgi";
   const writesAndFrames = (hits: string) => hits.trimEnd().split("\n").filter((url) =>
-    url.includes("action=update") || url.includes("/com/ptz.cgi") || url === frameUrl,
+    url.includes("action=update") || /\/com\/ptz(config)?\.cgi/.test(url) || url === frameUrl,
   );
 
   const applied = JSON.parse(await server.call("commission_apply", { camera: "lobby", spec: "e2e-budget", approve: true }));

@@ -3,7 +3,7 @@ import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { copyFileSync, readdirSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { parsePtzPosition, readCommissionSpec, registerCommission, verifyHandoffs, type CommissionDeps } from "./commission";
+import { onTarget, parseLimits, parseMoving, parsePresetRecords, parsePtzPosition, parseSettlePosition, readCommissionSpec, registerCommission, verifyHandoffs, type CommissionDeps } from "./commission";
 import { lockCamera } from "./camera-lock";
 import { makeLimiter } from "./rate-limit";
 import { deviceText } from "./device-text";
@@ -33,7 +33,11 @@ function harness(options: { ptz?: boolean; aoa?: boolean; aoaInstalled?: boolean
   const writes: string[] = [];
   const posts: unknown[] = [];
   const receipts: Array<{ tool: string; decision: string; detail: string; resultHash?: string; evidence?: string; invocationId?: string }> = [];
-  const presets = new Set<string>();
+  const presets = new Map<string, { pan: number; tilt: number; zoom: number }>();
+  // The stand-in head: a move sets a target that the head reaches on the arriveOnRead-th position read after it.
+  // While it travels the status reads `travelling`; once there, `arrived` (autofocus still hunting, as captured).
+  const ptz = { head: { pan: 143.25, tilt: -31.81, zoom: 100 }, target: null as { pan: number; tilt: number; zoom: number } | null, reads: 0, arriveOnRead: 1, travelling: "pan tilt zoom", arrived: "focus" };
+  const sleeps: number[] = [];
   let aoa = { devices: [{ id: 1 }], scenarios: [{ id: 4, name: "keep-me", type: "motion", devices: [{ id: 1 }], triggers: [{ type: "includeArea", vertices: [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5]] }], objectClassifications: [{ type: "vehicle" }] }] };
   let seq = 0;
   let aoaReads = 0;
@@ -63,8 +67,19 @@ function harness(options: { ptz?: boolean; aoa?: boolean; aoaInstalled?: boolean
     configParams: async (_tool, _camera, groups) => ({ ok: true, params: Object.fromEntries(Object.entries(state).filter(([param]) => groups.some((group) => param === group || param.startsWith(`${group}.`)))) }),
     vapix: async (_tool, _camera, path) => {
       if (path.includes("Brand.ProdShortName")) return { ok: true, body: "root.Brand.ProdShortName=AXIS TEST\nroot.Properties.Firmware.Version=1.2.3\nroot.Properties.System.SerialNumber=serial\n" };
-      if (path.includes("query=presetposcam")) return { ok: true, body: [...presets].map((name, i) => `presetposno${i + 1}=${name}`).join("\n") };
-      if (path.includes("setserverpresetname=")) presets.add(decodeURIComponent(path.split("setserverpresetname=")[1]!));
+      // Reply shapes captured from an AXIS Q6358-LE (AXIS OS 12.9.57), 2026-12-05.
+      if (path.endsWith("query=limits")) return { ok: true, body: "MinPan=-180\nMaxPan=180\nMinTilt=-90\nMaxTilt=20\nMinZoom=1\nMaxZoom=9999\nMinIris=1\n" };
+      if (path.endsWith("query=presetposcamdata")) return { ok: true, body: ["Preset Positions for camera 1", ...[...presets].map(([name, at], i) => `presetposno${i + 1}=${name}:pan=${at.pan.toFixed(6)}:tilt=${at.tilt.toFixed(6)}:zoom=${at.zoom}`)].join("\n") };
+      if (path.endsWith("query=position")) {
+        if (ptz.target && ++ptz.reads >= ptz.arriveOnRead) { ptz.head = ptz.target; ptz.target = null; }
+        return { ok: true, body: `pan=${ptz.head.pan.toFixed(2)}\ntilt=${ptz.head.tilt.toFixed(2)}\nzoom=${ptz.head.zoom}\nfocus=5051\nbrightness=5000\nautofocus=on` };
+      }
+      if (path.endsWith("query=status")) return { ok: true, body: `moving=${ptz.target ? ptz.travelling : ptz.arrived}\nautofocus=on` };
+      const move = /\/ptz\.cgi\?pan=(.+)&tilt=(.+)&zoom=(.+)$/.exec(path);
+      if (move) { ptz.target = { pan: Number(move[1]), tilt: Number(move[2]), zoom: Number(move[3]) }; ptz.reads = 0; }
+      // Only ptzconfig.cgi saves; the same argument on ptz.cgi answers 204 and saves nothing (AXIS OS 12.9.57).
+      // A save stores where the head is when it arrives, not where it is going.
+      if (path.includes("ptzconfig.cgi?setserverpresetname=")) presets.set(decodeURIComponent(path.split("setserverpresetname=")[1]!), { ...ptz.head });
       if (path.includes("action=update")) {
         writes.push(path);
         const query = new URL(`http://camera${path}`).searchParams;
@@ -87,6 +102,7 @@ function harness(options: { ptz?: boolean; aoa?: boolean; aoaInstalled?: boolean
       }
       return { ok: false, body: "" };
     },
+    sleep: async (ms) => { sleeps.push(ms); },
     confirm: async (camera, message, relatedRequestId) => {
       confirms.push({ camera, message, writes: writes.length, posts: posts.length, receipts: receipts.length });
       return options.confirm ? options.confirm(camera, message, relatedRequestId) : null;
@@ -95,7 +111,7 @@ function harness(options: { ptz?: boolean; aoa?: boolean; aoaInstalled?: boolean
   };
   withInvocations(server as never);
   registerCommission(server as never, deps);
-  return { root, state, writes, posts, receipts, presets, handlers, deps, confirms, aoa: () => aoa, privateKey, publicKey: publicKey.export({ type: "spki", format: "pem" }).toString() };
+  return { root, state, writes, posts, receipts, presets, ptz, sleeps, handlers, deps, confirms, aoa: () => aoa, privateKey, publicKey: publicKey.export({ type: "spki", format: "pem" }).toString() };
 }
 
 describe("commission handoff evidence", () => {
@@ -1972,9 +1988,9 @@ observe: { seconds: 1 }
   ];
   const requests = [
     "/axis-cgi/com/ptz.cgi?pan=170&tilt=-40&zoom=9999",
-    "/axis-cgi/com/ptz.cgi?setserverpresetname=Door",
+    "/axis-cgi/com/ptzconfig.cgi?setserverpresetname=Door",
     "/axis-cgi/com/ptz.cgi?pan=-10&tilt=5&zoom=1",
-    "/axis-cgi/com/ptz.cgi?setserverpresetname=Gate",
+    "/axis-cgi/com/ptzconfig.cgi?setserverpresetname=Gate",
   ];
 
   function setup(ptz = true) {
@@ -1995,7 +2011,7 @@ observe: { seconds: 1 }
       for (const spy of spies) expect(spy).not.toHaveBeenCalled();
       expect(h.writes).toEqual([]);
       expect(h.posts).toEqual([]);
-      expect([...h.presets]).toEqual([]);
+      expect([...h.presets.keys()]).toEqual([]);
       expect(h.state["Image.I0.Appearance.Rotation"]).toBe("0");
       expect(readdirSync(h.root)).toEqual(["specs"]);
     } finally {
@@ -2035,8 +2051,8 @@ observe: { seconds: 1 }
       try {
         const out = JSON.parse((await h.handlers.commission_apply!({ camera: "cam", spec: "door", approve: true })).content[0]!.text);
         expect(out.passed).toBeTrue();
-        expect(vapix.mock.calls.map(call => call[2]).filter(path => /ptz\.cgi\?(pan=|setserverpresetname=)/.test(path))).toEqual(requests);
-        expect([...h.presets]).toEqual(["Door", "Gate"]);
+        expect(vapix.mock.calls.map(call => call[2]).filter(path => /ptz\.cgi\?pan=|setserverpresetname=/.test(path))).toEqual(requests);
+        expect([...h.presets.keys()]).toEqual(["Door", "Gate"]);
         expect(actuation).toHaveBeenCalledTimes(1);
         expect(h.receipts.filter(receipt => receipt.decision === "deny")).toEqual([]);
         expect(h.state["Image.I0.Appearance.Rotation"]).toBe("180");
@@ -2070,7 +2086,7 @@ observe: { seconds: 1 }
     try {
       const out = JSON.parse((await fixed.handlers.commission_apply!({ camera: "cam", spec: "door", approve: true })).content[0]!.text);
       expect(out.passed).toBeTrue();
-      expect(vapix.mock.calls.map(call => call[2]).filter(path => path.includes("ptz.cgi"))).toEqual([]);
+      expect(vapix.mock.calls.map(call => call[2]).filter(path => /ptz(config)?\.cgi/.test(path))).toEqual([]);
       expect(fixed.receipts.filter(receipt => receipt.decision === "deny")).toEqual([]);
       expect(fixed.state["Image.I0.Appearance.Rotation"]).toBe("180");
     } finally { vapix.mockRestore(); }
@@ -2132,13 +2148,13 @@ test("commission rollback performed: a failed preset signs no rollback write", a
         saves.push(path);
         if (refused) return { ok: true, body: "Error: refused" };
       }
-      if (path.includes("query=presetposcam")) return { ok: true, body: "" };
+      if (path.includes("query=presetposcam")) return { ok: true, body: "Preset Positions for camera 1" };
       return vapix(tool, camera, path);
     };
     const handoff = await expectRollback(h, "presets:\n  Dock: { pan: 10, tilt: -5, zoom: 100 }\n", { performed: false, verified: null }, []);
     expect(handoff.applied).toEqual(refused ? [] : [{ preset: "Dock", pan: 10, tilt: -5, zoom: 100 }]);
-    expect(saves).toEqual(["/axis-cgi/com/ptz.cgi?setserverpresetname=Dock"]);
-    expect([...h.presets]).toEqual(refused ? [] : ["Dock"]);
+    expect(saves).toEqual(["/axis-cgi/com/ptzconfig.cgi?setserverpresetname=Dock"]);
+    expect([...h.presets.keys()]).toEqual(refused ? [] : ["Dock"]);
     expect(h.writes).toEqual([]);
     expect(plannedScopeWrites(h)).toEqual([]);
   }
@@ -2254,16 +2270,16 @@ test("camera request encoding: commission_apply rollback percent-encodes the par
 
 test("camera request encoding: commission_apply percent-encodes the preset name in the save request", async () => {
   const h = harness({ ptz: true });
-  const preset = "Dock & Gate=1 #2 50%+é?/x";
+  const preset = "Dock & Gate=1 #2 50%+?/x";
   writeFileSync(join(h.root, "specs/encoding.yaml"), `spec: camspec/0.1\nname: encoding\npresets:\n  ${JSON.stringify(preset)}: { pan: 1, tilt: 2, zoom: 3 }\n`);
   const vapix = spyOn(h.deps, "vapix");
   try {
     const result = await h.handlers.commission_apply!({ camera: "cam", spec: "encoding", approve: true });
-    expect(vapix.mock.calls.map(call => call[2]).filter(path => path.includes("/ptz.cgi?") && !path.includes("query="))).toEqual([
+    expect(vapix.mock.calls.map(call => call[2]).filter(path => /\/ptz(config)?\.cgi\?/.test(path) && !path.includes("query="))).toEqual([
       "/axis-cgi/com/ptz.cgi?pan=1&tilt=2&zoom=3",
-      "/axis-cgi/com/ptz.cgi?setserverpresetname=Dock%20%26%20Gate%3D1%20%232%2050%25%2B%C3%A9%3F%2Fx",
+      "/axis-cgi/com/ptzconfig.cgi?setserverpresetname=Dock%20%26%20Gate%3D1%20%232%2050%25%2B%3F%2Fx",
     ]);
-    expect([...h.presets]).toEqual([preset]);
+    expect([...h.presets.keys()]).toEqual([preset]);
     expect(JSON.parse(result.content[0]!.text).passed).toBeTrue();
   } finally { vapix.mockRestore(); }
 });
@@ -2537,7 +2553,7 @@ observe: { seconds: 0 }
     expect(out.scenarios).toEqual(results.map(result => ({ ...result, readback_diff: [deviceText(warning)] })));
     expect(h.writes).toEqual([]);
     expect(vapix.mock.calls.map(call => call[2]).filter(path => /ptz\.cgi\?pan=|setserverpresetname=|action=update/.test(path))).toEqual([]);
-    expect([...h.presets]).toEqual([]);
+    expect([...h.presets.keys()]).toEqual([]);
     expect(h.state["Image.I0.Appearance.Rotation"]).toBe("0");
     const details = h.receipts.map(receipt => receipt.detail);
     expect(details.filter(detail => /^(wrote |write FAILED |moved |saved preset |deployed scenario |rolled back )/.test(detail))).toEqual([]);
@@ -2721,22 +2737,713 @@ test("commission preset read-back: a preset is confirmed by its exact name, not 
     expect(handoff.verify).toEqual({ passed, failed: passed ? [] : missing });
     expect(verifyHandoffs(h.root, h.publicKey).bad).toEqual([]);
   };
+  const at = { pan: 0, tilt: 0, zoom: 1 };
   h.presets.clear();
-  for (const name of ["Gatehouse", "FrontGate", "Gate 2", "gate"]) h.presets.add(name);
+  for (const name of ["Gatehouse", "FrontGate", "Gate 2", "gate"]) h.presets.set(name, at);
   await verify(false);
-  h.presets.add("Gate");
+  h.presets.set("Gate", at);
   await verify(true);
 
-  const vapix = h.deps.vapix;
-  let body = "presetposno1=1,Gate\n";
-  h.deps.vapix = async (tool, camera, path) => path.includes("query=presetposcam")
-    ? { ok: true, body }
-    : vapix(tool, camera, path);
-  try {
-    await verify(true);
-    body = "presetposno1=1,Gatehouse\n";
-    await verify(false);
-  } finally { h.deps.vapix = vapix; }
+  // A stored name that only ends in ",Gate" is a different preset (ruling 2026-12-05; the name-only check took it).
+  h.presets.clear();
+  for (const name of ["1,Gate", "1,Gatehouse"]) h.presets.set(name, at);
+  await verify(false);
+});
+
+describe("commission presets: saved after the head stops, verified against the stored record", () => {
+  type At = { pan: number; tilt: number; zoom: number };
+  type Named = At & { name: string };
+  const metadata = "/axis-cgi/param.cgi?action=list&group=Brand.ProdShortName,Brand.ProdFullName,Brand.ProdNbr,Properties.Firmware.Version,Properties.System.SerialNumber";
+  const ptz = (query: string) => `/axis-cgi/com/ptz.cgi?${query}`;
+  const limits = ptz("query=limits"), stored = ptz("query=presetposcamdata"), position = ptz("query=position"), status = ptz("query=status");
+  const moveTo = (p: At) => ptz(`pan=${p.pan}&tilt=${p.tilt}&zoom=${p.zoom}`);
+  const save = (name: string) => `/axis-cgi/com/ptzconfig.cgi?setserverpresetname=${name}`;
+  const prepared = [metadata, limits, stored, metadata, limits, stored]; // the preview, then again under the camera lock
+  const door: Named = { name: "Door", pan: 10, tilt: -5, zoom: 100 };
+  const gate: Named = { name: "Gate", pan: -10, tilt: 5, zoom: 1 };
+  const dock: Named = { name: "Dock", pan: 170, tilt: -40, zoom: 9999 };
+  const at = ({ pan, tilt, zoom }: At) => ({ pan, tilt, zoom });
+  const applied = (p: Named) => ({ preset: p.name, ...at(p) });
+  // n position reads one second apart, each followed by `after` (the status read, when the position is on target).
+  const reads = (n: number, after: string[] = []) => Array.from({ length: n }, (_, i) => [...(i ? ["sleep 1000"] : []), position, ...after]).flat();
+  const closing = [stored, position]; // verification's stored-record read, then the handoff's scene position
+  const rollbackNote = "If verification fails, the server attempts to roll back parameter and scenario changes; preset moves and saved presets are not rolled back.";
+
+  // `reply` answers a request in place of the stand-in camera; undefined lets the stand-in answer.
+  function setup(presets: Named[] = [door], reply?: (path: string, h: ReturnType<typeof harness>) => { ok: boolean; body: string } | undefined) {
+    const h = harness({ ptz: true });
+    writeFileSync(join(h.root, "specs/presets.yaml"), `spec: camspec/0.1\nname: presets\npresets:\n${presets.map((p) => `  ${JSON.stringify(p.name)}: { pan: ${p.pan}, tilt: ${p.tilt}, zoom: ${p.zoom} }\n`).join("")}`);
+    const log: string[] = [];
+    const settleParams: unknown[] = [];
+    const { vapix, receipt } = h.deps;
+    h.deps.vapix = async (tool, camera, path) => { log.push(path); return reply?.(path, h) ?? vapix(tool, camera, path); };
+    h.deps.sleep = async (ms) => { log.push(`sleep ${ms}`); };
+    h.deps.receipt = (tool, params, ...rest) => { if ((params as { operation?: string }).operation === "settle") settleParams.push(params); receipt(tool, params, ...rest); };
+    return { h, log, settleParams };
+  }
+  async function run(h: ReturnType<typeof harness>, tool = "commission_apply") {
+    const out = JSON.parse((await h.handlers[tool]!({ camera: "cam", spec: "presets", approve: true })).content[0]!.text);
+    const handoff = JSON.parse(readFileSync(out.handoff, "utf8"));
+    expect(handoff.verify).toEqual({ passed: out.passed, failed: out.failed });
+    expect(verifyHandoffs(h.root, h.publicKey)).toMatchObject({ count: 1, bad: [] });
+    return { out, handoff };
+  }
+  const receipts = (h: ReturnType<typeof harness>) => h.receipts.map((r) => [r.decision, r.detail, r.evidence]);
+  type Row = Array<string | undefined>;
+  const framed = (out: { passed: boolean; handoff: string }, count: number, middle: Row[]): Row[] => [
+    ["allow", `preview: 0 params, ${count} presets, and 0 scenarios`, undefined],
+    ["allow", "client-confirmed preview seq 1", undefined],
+    ...middle,
+    ["allow", out.passed ? "verification passed" : "verification FAILED", undefined],
+    ["allow", `handoff ${basename(out.handoff)}`, undefined],
+  ];
+  const moved = (name: string): Row => ["allow", `moved for preset ${name}`, "device_acknowledged"];
+  const saved = (name: string): Row => ["allow", `saved preset ${name}`, "device_acknowledged"];
+  // A refusal before the form: the exact requests, one deny receipt, no form, no handoff, nothing stored.
+  async function expectRefused(s: ReturnType<typeof setup>, reason: string, requests: string[]) {
+    const before = [...s.h.presets];
+    const result = await s.h.handlers.commission_apply!({ camera: "cam", spec: "presets", approve: true });
+    expect(result).toMatchObject({ content: [{ text: `DENIED: ${reason}` }], isError: false });
+    expect(s.log).toEqual(requests);
+    expect(receipts(s.h)).toEqual([["deny", reason, undefined]]);
+    expect(s.h.confirms).toEqual([]);
+    expect([...s.h.presets]).toEqual(before);
+    expect(readdirSync(s.h.root)).toEqual(["specs"]);
+  }
+
+  test("a head that arrives on the third position read is saved once, after it reads on target with pan, tilt and zoom idle", async () => {
+    const { h, log, settleParams } = setup();
+    h.ptz.arriveOnRead = 3;
+    const { out, handoff } = await run(h);
+    expect(log).toEqual([...prepared, moveTo(door), ...reads(2), "sleep 1000", position, status, save("Door"), ...closing]);
+    expect(receipts(h)).toEqual(framed(out, 1, [moved("Door"), ["allow", "settled for preset Door: pan 10 tilt -5 zoom 100", undefined], saved("Door")]));
+    expect(settleParams).toEqual([{ camera: "cam", spec: "presets", approve: true, preset: "Door", operation: "settle" }]);
+    expect([...h.presets]).toEqual([["Door", at(door)]]);
+    expect(handoff.applied).toEqual([applied(door)]);
+    expect(handoff.verify).toEqual({ passed: true, failed: [] });
+    expect(handoff.rollback).toBeNull();
+  });
+
+  // "no": the status the camera gave 14 ms after a move, before the head had started.
+  // The handoff's `observed` is about the stored record, so it stays null; the last head position is in the receipt only.
+  test.each(["pan tilt zoom", "no"])("a head that never arrives in 8 reads is not saved (status while off target: moving=%s)", async (travelling) => {
+    const { h, log, settleParams } = setup();
+    h.ptz.arriveOnRead = Infinity;
+    h.ptz.travelling = travelling;
+    const { out, handoff } = await run(h);
+    expect(log).toEqual([...prepared, moveTo(door), ...reads(8), ...closing]);
+    expect(receipts(h)).toEqual(framed(out, 1, [moved("Door"), ["allow", "settle FAILED for preset Door: off target; last read pan 143.25 tilt -31.81 zoom 100; save not sent", undefined]]));
+    expect(settleParams).toEqual([{ camera: "cam", spec: "presets", approve: true, preset: "Door", operation: "settle" }]);
+    expect([...h.presets]).toEqual([]);
+    expect(handoff.applied).toEqual([]);
+    expect(handoff.verify).toEqual({ passed: false, failed: [{ param: "preset:Door", desired: JSON.stringify(door), observed: null }] });
+    expect(handoff.rollback).toEqual({ performed: false, verified: null });
+  });
+
+  test("when the second of three presets does not settle, the first stays saved and applied and nothing is sent for the third", async () => {
+    const { h, log } = setup([door, gate, dock], (path, h) => { if (path === moveTo(gate)) h.ptz.arriveOnRead = Infinity; return undefined; });
+    const { out, handoff } = await run(h);
+    expect(log).toEqual([...prepared, moveTo(door), position, status, save("Door"), moveTo(gate), ...reads(8), ...closing]);
+    expect(receipts(h)).toEqual(framed(out, 3, [
+      moved("Door"), ["allow", "settled for preset Door: pan 10 tilt -5 zoom 100", undefined], saved("Door"),
+      moved("Gate"), ["allow", "settle FAILED for preset Gate: off target; last read pan 10 tilt -5 zoom 100; save not sent", undefined],
+    ]));
+    expect([...h.presets]).toEqual([["Door", at(door)]]);
+    expect(handoff.applied).toEqual([applied(door)]);
+    expect(handoff.verify).toEqual({ passed: false, failed: [
+      { param: "preset:Gate", desired: JSON.stringify(gate), observed: null },
+      { param: "preset:Dock", desired: "Dock", observed: null },
+    ] });
+  });
+
+  test("a move the camera does not acknowledge fails that preset and nothing is sent for the next one", async () => {
+    const { h, log } = setup([door, gate], (path) => path === moveTo(door) ? { ok: false, body: "" } : undefined);
+    const { out, handoff } = await run(h);
+    expect(log).toEqual([...prepared, moveTo(door), ...closing]);
+    expect(receipts(h)).toEqual(framed(out, 2, [["allow", "move FAILED for preset Door", "unknown"]]));
+    expect([...h.presets]).toEqual([]);
+    expect(handoff.applied).toEqual([]);
+    expect(handoff.verify).toEqual({ passed: false, failed: [
+      { param: "preset:Door", desired: JSON.stringify(door), observed: null },
+      { param: "preset:Gate", desired: "Gate", observed: null },
+    ] });
+  });
+
+  test("a save the camera does not acknowledge fails that preset and nothing is sent for the next one", async () => {
+    const { h, log } = setup([door, gate], (path) => path === save("Door") ? { ok: false, body: "" } : undefined);
+    const { out, handoff } = await run(h);
+    expect(log).toEqual([...prepared, moveTo(door), position, status, save("Door"), ...closing]);
+    expect(receipts(h)).toEqual(framed(out, 2, [moved("Door"), ["allow", "settled for preset Door: pan 10 tilt -5 zoom 100", undefined], ["allow", "save FAILED for preset Door", "unknown"]]));
+    expect([...h.presets]).toEqual([]);
+    expect(handoff.applied).toEqual([]);
+    expect(handoff.verify).toEqual({ passed: false, failed: [
+      { param: "preset:Door", desired: JSON.stringify(door), observed: null },
+      { param: "preset:Gate", desired: "Gate", observed: null },
+    ] });
+  });
+
+  test.each(["pan", "tilt", "zoom focus", "pan tilt"])("on target but still reporting moving=%s for all 8 reads is not saved", async (moving) => {
+    const { h, log } = setup();
+    h.ptz.arrived = moving;
+    const { out, handoff } = await run(h);
+    expect(log).toEqual([...prepared, moveTo(door), ...reads(8, [status]), ...closing]);
+    expect(receipts(h)).toEqual(framed(out, 1, [moved("Door"), ["allow", "settle FAILED for preset Door: still moving; last read pan 10 tilt -5 zoom 100; save not sent", undefined]]));
+    expect([...h.presets]).toEqual([]);
+    expect(handoff.applied).toEqual([]);
+    expect(handoff.verify).toEqual({ passed: false, failed: [{ param: "preset:Door", desired: JSON.stringify(door), observed: null }] });
+  });
+
+  test.each(["focus", "no"])("on target with moving=%s is saved: only pan, tilt and zoom hold the save back", async (moving) => {
+    const { h, log } = setup();
+    h.ptz.arrived = moving;
+    const { out, handoff } = await run(h);
+    expect(log).toEqual([...prepared, moveTo(door), position, status, save("Door"), ...closing]);
+    expect(receipts(h)).toEqual(framed(out, 1, [moved("Door"), ["allow", "settled for preset Door: pan 10 tilt -5 zoom 100", undefined], saved("Door")]));
+    expect(handoff.applied).toEqual([applied(door)]);
+    expect(handoff.verify).toEqual({ passed: true, failed: [] });
+  });
+
+  test.each([
+    ["pan", "pan=10.50\r\ntilt=-5.00\r\nzoom=100", "pan 10.5 tilt -5 zoom 100"],
+    ["tilt", "pan=10.00\r\ntilt=-5.50\r\nzoom=100", "pan 10 tilt -5.5 zoom 100"],
+    ["zoom", "pan=10.00\r\ntilt=-5.00\r\nzoom=50", "pan 10 tilt -5 zoom 50"],
+  ])("a head with only the %s off target and moving=no is not saved until a read shows it there", async (_axis, fields, lastRead) => {
+    // One axis is off target, and the camera calls itself idle throughout.
+    const off = { ok: true, body: `${fields}\r\nautofocus=on\r\n` };
+    const idle = { ok: true, body: "moving=no\r\nautofocus=on\r\n" };
+    let positionReads = 0;
+    const { h, log } = setup([door], (path) => path === status ? idle : path === position && ++positionReads <= 2 ? off : undefined);
+    const { out, handoff } = await run(h);
+    expect(log).toEqual([...prepared, moveTo(door), ...reads(2), "sleep 1000", position, status, save("Door"), ...closing]);
+    expect(receipts(h)).toEqual(framed(out, 1, [moved("Door"), ["allow", "settled for preset Door: pan 10 tilt -5 zoom 100", undefined], saved("Door")]));
+    expect([...h.presets]).toEqual([["Door", at(door)]]);
+    expect(handoff.verify).toEqual({ passed: true, failed: [] });
+
+    // Not there in any of the 8 reads: no status read, no save.
+    const never = setup([door], (path) => path === status ? idle : path === position ? off : undefined);
+    const stuck = await run(never.h);
+    expect(never.log.slice(0, -closing.length)).toEqual([...prepared, moveTo(door), ...reads(8)]);
+    expect(receipts(never.h)).toEqual(framed(stuck.out, 1, [moved("Door"), ["allow", `settle FAILED for preset Door: off target; last read ${lastRead}; save not sent`, undefined]]));
+    expect([...never.h.presets]).toEqual([]);
+    expect(stuck.handoff.applied).toEqual([]);
+    expect(stuck.handoff.verify).toEqual({ passed: false, failed: [{ param: "preset:Door", desired: JSON.stringify(door), observed: null }] });
+  });
+
+  test.each([
+    ["not ok", () => ({ ok: false, body: "pan=10\ntilt=-5\nzoom=100" })],
+    ["malformed", () => ({ ok: true, body: "pan=10\ntilt=-5" })],
+    ["on target with an Error line", () => ({ ok: true, body: "pan=10\ntilt=-5\nzoom=100\nError: stale" })],
+    ["on target with an Error line shaped like a field", () => ({ ok: true, body: "pan=10\ntilt=-5\nzoom=100\nError=stale" })],
+    ["on-target fields inside an HTML page", () => ({ ok: true, body: "<html><body>\npan=10.00\ntilt=-5.00\nzoom=100\n</body></html>" })],
+    ["on target beside a line that is not a field", () => ({ ok: true, body: "pan=10.00\ntilt=-5.00\nzoom=100\nplease retry" })],
+    ["on target with a repeated field", () => ({ ok: true, body: "pan=10.00\ntilt=-5.00\nzoom=100\nautofocus=on\nautofocus=off" })],
+    ["a pan of 22 digits", () => ({ ok: true, body: "pan=3600000000000000000000\r\ntilt=-5.00\r\nzoom=100\r\n" })],
+    ["a pan with seven decimals", () => ({ ok: true, body: "pan=10.0000001\r\ntilt=-5.00\r\nzoom=100\r\n" })],
+    ["on target with a blank line inside", () => ({ ok: true, body: "pan=10.00\r\ntilt=-5.00\r\n\r\nzoom=100\r\n" })],
+    ["on target with a bare carriage return inside", () => ({ ok: true, body: "pan=10.00\r\ntilt=-5.00\r\nzoom=100\r\nautofocus=on\rpan=10.00\r\n" })],
+    ["thrown", () => { throw new Error("socket closed"); }],
+  ] as const)("a position read that is unreadable (%s) stops the settle at once: no save, no further read", async (_label, bad) => {
+    const first = setup([door], (path) => path === position ? bad() : undefined);
+    const a = await run(first.h);
+    expect(first.log).toEqual([...prepared, moveTo(door), position, ...closing]);
+    expect(receipts(first.h)).toEqual(framed(a.out, 1, [moved("Door"), ["allow", "settle FAILED for preset Door: position unreadable; no position read; save not sent", undefined]]));
+    expect([...first.h.presets]).toEqual([]);
+    expect(a.handoff.applied).toEqual([]);
+    expect(a.handoff.verify).toEqual({ passed: false, failed: [{ param: "preset:Door", desired: JSON.stringify(door), observed: null }] });
+
+    // Unreadable on the second read: the first read is the last position known.
+    let seen = 0;
+    const second = setup([door], (path) => path === position && ++seen > 1 ? bad() : undefined);
+    second.h.ptz.arriveOnRead = Infinity;
+    const b = await run(second.h);
+    expect(second.log).toEqual([...prepared, moveTo(door), ...reads(2), ...closing]);
+    expect(receipts(second.h)).toEqual(framed(b.out, 1, [moved("Door"), ["allow", "settle FAILED for preset Door: position unreadable; last read pan 143.25 tilt -31.81 zoom 100; save not sent", undefined]]));
+    expect([...second.h.presets]).toEqual([]);
+    expect(b.handoff.applied).toEqual([]);
+    expect(b.handoff.verify).toEqual({ passed: false, failed: [{ param: "preset:Door", desired: JSON.stringify(door), observed: null }] });
+  });
+
+  test.each([
+    ["not ok", () => ({ ok: false, body: "moving=no" })],
+    ["no moving line", () => ({ ok: true, body: "autofocus=on" })],
+    ["empty value", () => ({ ok: true, body: "moving=\nautofocus=on" })],
+    ["two moving lines", () => ({ ok: true, body: "moving=no\nmoving=pan" })],
+    ["comma-separated axes", () => ({ ok: true, body: "moving=pan,tilt\nautofocus=on" })],
+    ["an axis name that was never captured", () => ({ ok: true, body: "moving=focus iris\nautofocus=on" })],
+    ["no beside an axis", () => ({ ok: true, body: "moving=no pan\nautofocus=on" })],
+    ["idle with an Error line", () => ({ ok: true, body: "moving=no\nError: unavailable" })],
+    ["idle with an Error line shaped like a field", () => ({ ok: true, body: "moving=no\nError=unavailable" })],
+    ["idle inside an HTML page", () => ({ ok: true, body: "<html><body>\nmoving=no\n</body></html>" })],
+    ["an axis named twice", () => ({ ok: true, body: "moving=focus focus\nautofocus=on" })],
+    ["idle with a repeated field", () => ({ ok: true, body: "moving=no\nautofocus=on\nautofocus=off" })],
+    ["idle, then a second movement report after a bare carriage return", () => ({ ok: true, body: "moving=no\r\nautofocus=on\rmoving=pan\r\n" })],
+    ["idle with a blank line inside", () => ({ ok: true, body: "moving=no\r\n\r\nautofocus=on\r\n" })],
+    ["idle followed by a form feed", () => ({ ok: true, body: "moving=no\f\r\nautofocus=on\r\n" })],
+    ["axes separated by a tab", () => ({ ok: true, body: "moving=pan\ttilt\r\nautofocus=on\r\n" })],
+    ["thrown", () => { throw new Error("socket closed"); }],
+  ] as const)("a movement status that is unreadable (%s) stops the settle at once: no save, no further read", async (_label, bad) => {
+    const { h, log } = setup([door], (path) => path === status ? bad() : undefined);
+    const { out, handoff } = await run(h);
+    expect(log).toEqual([...prepared, moveTo(door), position, status, ...closing]);
+    expect(receipts(h)).toEqual(framed(out, 1, [moved("Door"), ["allow", "settle FAILED for preset Door: movement status unreadable; last read pan 10 tilt -5 zoom 100; save not sent", undefined]]));
+    expect([...h.presets]).toEqual([]);
+    expect(handoff.applied).toEqual([]);
+    expect(handoff.verify).toEqual({ passed: false, failed: [{ param: "preset:Door", desired: JSON.stringify(door), observed: null }] });
+  });
+
+  test("HTML pages carrying on-target position fields and moving=no do not authorize a save", async () => {
+    const page = (fields: string) => ({ ok: true, body: `<html><body>\n${fields}\n</body></html>` });
+    const { h, log } = setup([door], (path) => path === position ? page("pan=10.00\ntilt=-5.00\nzoom=100") : path === status ? page("moving=no") : undefined);
+    const { out, handoff } = await run(h);
+    expect(log).toEqual([...prepared, moveTo(door), position, ...closing]);
+    expect(receipts(h)).toEqual(framed(out, 1, [moved("Door"), ["allow", "settle FAILED for preset Door: position unreadable; no position read; save not sent", undefined]]));
+    expect([...h.presets]).toEqual([]);
+    expect(handoff.verify).toEqual({ passed: false, failed: [{ param: "preset:Door", desired: JSON.stringify(door), observed: null }] });
+  });
+
+  test("a head moved between the last read and the save fails on the stored coordinates (a name-only check passes this)", async () => {
+    const moved3 = { pan: 10.3, tilt: -5, zoom: 100 };
+    const { h, log } = setup([door], (path, h) => { if (path === save("Door")) h.ptz.head = moved3; return undefined; });
+    const { out, handoff } = await run(h);
+    expect(log).toEqual([...prepared, moveTo(door), position, status, save("Door"), ...closing]);
+    expect(receipts(h)).toEqual(framed(out, 1, [moved("Door"), ["allow", "settled for preset Door: pan 10 tilt -5 zoom 100", undefined], saved("Door")]));
+    expect([...h.presets]).toEqual([["Door", moved3]]);
+    expect(out).toMatchObject({ passed: false, rolled_back: false, rollback_verified: null });
+    expect(handoff.applied).toEqual([applied(door)]);
+    expect(handoff.verify).toEqual({ passed: false, failed: [{ param: "preset:Door", desired: JSON.stringify(at(door)), observed: JSON.stringify(moved3) }] });
+  });
+
+  test("a name already stored at the spec position is not moved, read or saved again, and the form says so", async () => {
+    const existing = { pan: 10.05, tilt: -5.03, zoom: 99 };
+    const both = setup([door, gate]);
+    both.h.presets.set("Door", existing);
+    const a = await run(both.h);
+    expect(both.log).toEqual([...prepared, moveTo(gate), position, status, save("Gate"), ...closing]);
+    expect(receipts(both.h)).toEqual(framed(a.out, 2, [moved("Gate"), ["allow", "settled for preset Gate: pan -10 tilt 5 zoom 1", undefined], saved("Gate")]));
+    expect(both.h.confirms.map((asked) => asked.message.split("\n").slice(1))).toEqual([[
+      "Parameter changes: none",
+      "Presets: the camera will physically move to each position and save it there:",
+      '- "Gate": pan -10, tilt 5, zoom 1',
+      'Presets already stored at the spec position (not moved): "Door" (spec pan 10, tilt -5, zoom 100)',
+      rollbackNote,
+    ]]);
+    expect([...both.h.presets]).toEqual([["Door", existing], ["Gate", at(gate)]]);
+    expect(a.handoff.applied).toEqual([applied(gate)]);
+    expect(a.handoff.verify).toEqual({ passed: true, failed: [] });
+
+    const only = setup();
+    only.h.presets.set("Door", existing);
+    const b = await run(only.h);
+    expect(only.log).toEqual([...prepared, ...closing]);
+    expect(receipts(only.h)).toEqual(framed(b.out, 1, []));
+    expect(only.h.confirms.map((asked) => asked.message.split("\n").slice(1))).toEqual([[
+      "Parameter changes: none", 'Presets already stored at the spec position (not moved): "Door" (spec pan 10, tilt -5, zoom 100)', rollbackNote,
+    ]]);
+    expect([...only.h.presets]).toEqual([["Door", existing]]);
+    expect(b.handoff.applied).toEqual([]);
+    expect(b.handoff.verify).toEqual({ passed: true, failed: [] });
+  });
+
+  test("a name already stored at a different position is refused before the form, with nothing written or moved", async () => {
+    const s = setup([gate, door]);
+    s.h.presets.set("Door", { pan: 10.3, tilt: -5, zoom: 100 });
+    await expectRefused(s, 'preset "Door" already exists on the camera at a different position (pan 10.3, tilt -5, zoom 100); nothing written', [metadata, limits, stored]);
+
+    // The numbers shown are the parsed ones, and the name is quoted as JSON.
+    const slashed: Named = { ...door, name: "Do\\or" };
+    const quoted = setup([slashed]);
+    quoted.h.presets.set(slashed.name, { pan: 143.256653, tilt: -31.757507, zoom: 100 });
+    await expectRefused(quoted, 'preset "Do\\\\or" already exists on the camera at a different position (pan 143.256653, tilt -31.757507, zoom 100); nothing written', [metadata, limits, stored]);
+  });
+
+  test.each([
+    ["tilt", { pan: 10, tilt: -5.3, zoom: 100 }],
+    ["zoom", { pan: 10, tilt: -5, zoom: 104 }],
+  ])("a name already stored with only the %s off the spec is refused before the form", async (_axis, where) => {
+    const s = setup([door]);
+    s.h.presets.set("Door", where);
+    await expectRefused(s, `preset "Door" already exists on the camera at a different position (pan ${where.pan}, tilt ${where.tilt}, zoom ${where.zoom}); nothing written`, [metadata, limits, stored]);
+  });
+
+  test("a name stored 0.095 degrees from the spec pan is already stored: the full tolerance applies before the form, not the settle's 0.09", async () => {
+    const near = { pan: 10.095, tilt: -5, zoom: 100 };
+    const { h, log } = setup([door]);
+    h.presets.set("Door", near);
+    const { out, handoff } = await run(h);
+    expect(log).toEqual([...prepared, ...closing]);
+    expect(receipts(h)).toEqual(framed(out, 1, []));
+    expect([...h.presets]).toEqual([["Door", near]]);
+    expect(handoff.applied).toEqual([]);
+    expect(handoff.verify).toEqual({ passed: true, failed: [] });
+  });
+
+  test("two stored presets with the spec's name are refused before the form", async () => {
+    const body = "Preset Positions for camera 1\npresetposno2=Door:pan=10.000000:tilt=-5.000000:zoom=100\npresetposno1=Door:pan=10.000000:tilt=-5.000000:zoom=100";
+    await expectRefused(setup([door], (path) => path === stored ? { ok: true, body } : undefined), 'more than one stored preset is named "Door"; nothing written', [metadata, limits, stored]);
+  });
+
+  test.each([
+    { pan: 180.5, tilt: -5, zoom: 100 }, { pan: -180.5, tilt: -5, zoom: 100 }, { pan: 10, tilt: 20.5, zoom: 100 },
+    { pan: 10, tilt: -90.5, zoom: 100 }, { pan: 10, tilt: -5, zoom: 10000 }, { pan: 10, tilt: -5, zoom: 0 },
+  ])("a target outside the camera's limits (%o) is refused before the form", async (outside) => {
+    await expectRefused(setup([gate, { name: "Dock", ...outside }]), 'preset "Dock" is outside the camera\'s PTZ limits; nothing written', [metadata, limits]);
+  });
+
+  test("targets exactly on the camera's limits are applied", async () => {
+    const high: Named = { name: "Door", pan: 180, tilt: 20, zoom: 9999 };
+    const low: Named = { name: "Gate", pan: -180, tilt: -90, zoom: 1 };
+    const { h } = setup([high, low]);
+    const { handoff } = await run(h);
+    expect(handoff.applied).toEqual([applied(high), applied(low)]);
+    expect(handoff.verify).toEqual({ passed: true, failed: [] });
+  });
+
+  test.each([
+    ["not ok", () => ({ ok: false, body: "MinPan=-180\nMaxPan=180\nMinTilt=-90\nMaxTilt=20\nMinZoom=1\nMaxZoom=9999" })],
+    ["an Error line", () => ({ ok: true, body: "Error: no PTZ\nMinPan=-180\nMaxPan=180\nMinTilt=-90\nMaxTilt=20\nMinZoom=1\nMaxZoom=9999" })],
+    ["an Error line shaped like a field", () => ({ ok: true, body: "MinPan=-180\nMaxPan=180\nMinTilt=-90\nMaxTilt=20\nMinZoom=1\nMaxZoom=9999\nError=no PTZ" })],
+    ["a limit missing", () => ({ ok: true, body: "MinPan=-180\nMaxPan=180\nMinTilt=-90\nMaxTilt=20\nMinZoom=1" })],
+    ["a limit given twice", () => ({ ok: true, body: "MinPan=-180\nMaxPan=180\nMaxPan=90\nMinTilt=-90\nMaxTilt=20\nMinZoom=1\nMaxZoom=9999" })],
+    ["a form feed inside a limit value", () => ({ ok: true, body: "MinPan=-180\r\nMaxPan=180\r\nMinTilt=-90\r\nMaxTilt=20\r\nMinZoom=1\r\nMaxZoom=\f9999\r\n" })],
+    ["a space after a limit value", () => ({ ok: true, body: "MinPan=-180\r\nMaxPan=180\r\nMinTilt=-90\r\nMaxTilt=20\r\nMinZoom=1\r\nMaxZoom=9999 \r\n" })],
+    ["the six limits inside an HTML page", () => ({ ok: true, body: "<html><body>\nMinPan=-180\nMaxPan=180\nMinTilt=-90\nMaxTilt=20\nMinZoom=1\nMaxZoom=9999\n</body></html>" })],
+    ["another field given twice", () => ({ ok: true, body: "MinPan=-180\nMaxPan=180\nMinTilt=-90\nMaxTilt=20\nMinZoom=1\nMaxZoom=9999\nMinIris=1\nMinIris=2" })],
+    ["a limit of six integer digits", () => ({ ok: true, body: "MinPan=-180\nMaxPan=180\nMinTilt=-90\nMaxTilt=20\nMinZoom=1\nMaxZoom=100000" })],
+    ["a blank line inside", () => ({ ok: true, body: "MinPan=-180\r\nMaxPan=180\r\n\r\nMinTilt=-90\r\nMaxTilt=20\r\nMinZoom=1\r\nMaxZoom=9999\r\n" })],
+    ["thrown", () => { throw new Error("socket closed"); }],
+  ] as const)("limits that cannot be read (%s) are refused before the form", async (_label, bad) => {
+    await expectRefused(setup([door], (path) => path === limits ? bad() : undefined), "PTZ limits could not be read; nothing written", [metadata, limits]);
+  });
+
+  test.each([
+    ["not ok", () => ({ ok: false, body: "Preset Positions for camera 1" })],
+    ["an Error line", () => ({ ok: true, body: "Preset Positions for camera 1\nError: not available" })],
+    ["a record that does not parse", () => ({ ok: true, body: "Preset Positions for camera 1\npresetposno1=Gate" })],
+    ["an empty reply", () => ({ ok: true, body: "" })],
+    ["a page that is not an inventory", () => ({ ok: true, body: "<html>Unavailable</html>" })],
+    ["records without the header line", () => ({ ok: true, body: "presetposno1=Gate:pan=-10.000000:tilt=5.000000:zoom=1" })],
+    ["a stray line beside a record", () => ({ ok: true, body: "Preset Positions for camera 1\npresetposno1=Gate:pan=-10.000000:tilt=5.000000:zoom=1\nDoor moved" })],
+    ["the spec's name stored in a record with repeated coordinates", () => ({ ok: true, body: "Preset Positions for camera 1\npresetposno1=Door:pan=15.000000:tilt=0.000000:zoom=100:pan=60.000000:tilt=0.000000:zoom=100" })],
+    ["two records in one slot", () => ({ ok: true, body: "Preset Positions for camera 1\npresetposno1=Gate:pan=-10.000000:tilt=5.000000:zoom=1\npresetposno1=Dock:pan=170.000000:tilt=-40.000000:zoom=9999" })],
+    ["a header for camera 0", () => ({ ok: true, body: "Preset Positions for camera 0" })],
+    ["a blank line inside", () => ({ ok: true, body: "Preset Positions for camera 1\r\n\r\npresetposno1=Gate:pan=-10.000000:tilt=5.000000:zoom=1\r\n" })],
+    ["a record in slot 0", () => ({ ok: true, body: "Preset Positions for camera 1\r\npresetposno0=Gate:pan=-10.000000:tilt=5.000000:zoom=1\r\n" })],
+    ["thrown", () => { throw new Error("socket closed"); }],
+  ] as const)("stored presets that cannot be read (%s) are refused before the form", async (_label, bad) => {
+    await expectRefused(setup([door], (path) => path === stored ? bad() : undefined), "stored presets could not be read; nothing written", [metadata, limits, stored]);
+  });
+
+  test("a stored name hidden behind a partial record and a bare carriage return is refused before the form, with nothing moved or saved", async () => {
+    // Door is stored at pan 40 and the spec asks for pan 10; read as one record, the reply would hide the name.
+    const body = "Preset Positions for camera 1\r\npresetposno1=partial\rpresetposno2=Door:pan=40.000000:tilt=-5.000000:zoom=100\r\n";
+    const s = setup([door], (path) => path === stored ? { ok: true, body } : undefined);
+    s.h.presets.set("Door", { pan: 40, tilt: -5, zoom: 100 });
+    await expectRefused(s, "stored presets could not be read; nothing written", [metadata, limits, stored]);
+    expect([...s.h.presets]).toEqual([["Door", { pan: 40, tilt: -5, zoom: 100 }]]);
+  });
+
+  test("a preset created between the form and the lock is denied as a change while waiting, with nothing moved or saved", async () => {
+    const { h, log } = setup();
+    h.deps.confirm = async () => { h.presets.set("Door", at(door)); return null; };
+    const result = await h.handlers.commission_apply!({ camera: "cam", spec: "presets", approve: true });
+    const reason = "the camera or spec changed while waiting for confirmation; nothing written, dry-run again";
+    expect(result.content[0]!.text).toBe(`DENIED: ${reason}`);
+    expect(log).toEqual(prepared);
+    expect(receipts(h)).toEqual([
+      ["allow", "preview: 0 params, 1 presets, and 0 scenarios", undefined], ["allow", "client-confirmed preview seq 1", undefined], ["deny", reason, undefined],
+    ]);
+    expect(readdirSync(h.root)).toEqual(["specs"]);
+  });
+
+  test("limits that become unreadable between the form and the lock are denied with that reason, and nothing is moved or saved", async () => {
+    let limitReads = 0;
+    const { h, log } = setup([door], (path) => path === limits && ++limitReads === 2 ? { ok: true, body: "<html>Unavailable</html>" } : undefined);
+    const result = await h.handlers.commission_apply!({ camera: "cam", spec: "presets", approve: true });
+    const reason = "PTZ limits could not be read; nothing written";
+    expect(result).toMatchObject({ content: [{ text: `DENIED: ${reason}` }], isError: false });
+    expect(log).toEqual([metadata, limits, stored, metadata, limits]);
+    expect(receipts(h)).toEqual([
+      ["allow", "preview: 0 params, 1 presets, and 0 scenarios", undefined], ["allow", "client-confirmed preview seq 1", undefined], ["deny", reason, undefined],
+    ]);
+    expect(h.confirms.length).toBe(1);
+    expect([...h.presets]).toEqual([]);
+    expect(readdirSync(h.root)).toEqual(["specs"]);
+  });
+
+  test("plan and dry-run read neither limits nor stored presets and list every spec preset", async () => {
+    const { h, log } = setup([door, gate]);
+    h.presets.set("Door", { pan: 90, tilt: 0, zoom: 1 });
+    for (const tool of ["commission_plan", "commission_apply"]) {
+      const out = JSON.parse((await h.handlers[tool]!({ camera: "cam", spec: "presets", approve: false })).content[0]!.text);
+      expect(out.presets).toEqual([door, gate]);
+    }
+    expect(log).toEqual([metadata, metadata]);
+    expect(h.receipts.map((r) => r.decision)).toEqual(["allow", "allow"]);
+  });
+
+  test("commission_verify compares the stored record with the spec and sends no recall or move", async () => {
+    const failure = (desired: string, observed: string | null) => ({ passed: false, failed: [{ param: "preset:Gate", desired, observed }] });
+    const cases: Array<[Array<[string, At]>, { passed: boolean; failed: unknown[] }]> = [
+      [[["Gate", at(gate)]], { passed: true, failed: [] }],
+      [[["Gate", { pan: -10.1, tilt: 4.9, zoom: 3 }]], { passed: true, failed: [] }],
+      [[["Gate", { pan: -10.3, tilt: 5, zoom: 1 }]], failure(JSON.stringify(at(gate)), JSON.stringify({ pan: -10.3, tilt: 5, zoom: 1 }))],
+      [[["Gate", { pan: -10, tilt: 5.3, zoom: 1 }]], failure(JSON.stringify(at(gate)), JSON.stringify({ pan: -10, tilt: 5.3, zoom: 1 }))],
+      [[["Gate", { pan: -10, tilt: 5, zoom: 4 }]], failure(JSON.stringify(at(gate)), JSON.stringify({ pan: -10, tilt: 5, zoom: 4 }))],
+      [[["X,Gate", at(gate)]], failure("Gate", null)],
+      [[], failure("Gate", null)],
+    ];
+    for (const [records, verify] of cases) {
+      const { h, log } = setup([gate]);
+      for (const [name, where] of records) h.presets.set(name, where);
+      const { out, handoff } = await run(h, "commission_verify");
+      expect(handoff.verify).toEqual(verify);
+      expect(log).toEqual([metadata, ...closing]);
+      expect(receipts(h)).toEqual([["allow", verify.passed ? "verification passed" : "verification FAILED", undefined], ["allow", `handoff ${basename(out.handoff)}`, undefined]]);
+      expect(handoff.applied).toEqual([]);
+    }
+  });
+
+  const inventory = "Preset Positions for camera 1\npresetposno1=Gate:pan=-10.000000:tilt=5.000000:zoom=1";
+  test.each([
+    ["two records with the name", () => ({ ok: true, body: `${inventory}\n${inventory.split("\n")[1]!.replace("no1", "no2")}` }), "more than one stored preset has this name"],
+    ["a reply that is not ok", () => ({ ok: false, body: inventory }), null],
+    ["an Error line", () => ({ ok: true, body: `${inventory}\nError: not available` }), null],
+    ["a record that does not parse", () => ({ ok: true, body: `${inventory}\npresetposno2=Gate` }), null],
+    ["records without the header line", () => ({ ok: true, body: inventory.split("\n")[1]! }), null],
+    ["a stray line beside the record", () => ({ ok: true, body: `${inventory}\nDoor moved` }), null],
+    ["a record with repeated coordinates", () => ({ ok: true, body: `${inventory}:pan=60.000000:tilt=0.000000:zoom=100` }), null],
+    ["a header for camera 0", () => ({ ok: true, body: inventory.replace("camera 1", "camera 0") }), null],
+    ["a record in slot 0", () => ({ ok: true, body: inventory.replace("no1", "no0") }), null],
+    ["a blank line inside", () => ({ ok: true, body: inventory.replace("\n", "\n\n") }), null],
+    ["a page that is not an inventory", () => ({ ok: true, body: "<html>Unavailable</html>" }), null],
+    ["a read that throws", () => { throw new Error("socket closed"); }, null],
+  ] as const)("commission_verify fails a preset on %s and still signs the handoff", async (_label, reply, observed) => {
+    const { h, log } = setup([gate], (path) => path === stored ? reply() : undefined);
+    const { out, handoff } = await run(h, "commission_verify");
+    expect(handoff.verify).toEqual({ passed: false, failed: [{ param: "preset:Gate", desired: "Gate", observed }] });
+    expect(log).toEqual([metadata, ...closing]);
+    expect(receipts(h)).toEqual([["allow", "verification FAILED", undefined], ["allow", `handoff ${basename(out.handoff)}`, undefined]]);
+  });
+
+  test("commission_verify: two records claiming one slot fail both presets, each stored at its spec position", async () => {
+    const body = "Preset Positions for camera 1\npresetposno1=Gate:pan=-10.000000:tilt=5.000000:zoom=1\npresetposno1=Dock:pan=170.000000:tilt=-40.000000:zoom=9999";
+    const { h } = setup([gate, dock], (path) => path === stored ? { ok: true, body } : undefined);
+    const { handoff } = await run(h, "commission_verify");
+    expect(handoff.verify).toEqual({ passed: false, failed: [{ param: "preset:Gate", desired: "Gate", observed: null }, { param: "preset:Dock", desired: "Dock", observed: null }] });
+    // With the second record in its own slot the same two presets pass.
+    const ok = setup([gate, dock], (path) => path === stored ? { ok: true, body: body.replace("presetposno1=Dock", "presetposno2=Dock") } : undefined);
+    expect((await run(ok.h, "commission_verify")).handoff.verify).toEqual({ passed: true, failed: [] });
+  });
+
+  test("commission_verify: a stored pan of 22 digits, a whole number of turns from the spec's, is unreadable and fails the preset", async () => {
+    const near: Named = { name: "Gate", pan: 2, tilt: 5, zoom: 1 };
+    const { h } = setup([near], (path) => path === stored ? { ok: true, body: "Preset Positions for camera 1\r\npresetposno1=Gate:pan=3600000000000000000000:tilt=5.000000:zoom=1\r\n" } : undefined);
+    const { handoff } = await run(h, "commission_verify");
+    expect(handoff.verify).toEqual({ passed: false, failed: [{ param: "preset:Gate", desired: "Gate", observed: null }] });
+  });
+
+  test("commission_verify: a spec coordinate that sits just under a millionth boundary is not rounded up into tolerance", async () => {
+    // 0.10051449999999999 is 0.100514 to six decimals, so a stored 0.200515 is 0.100001 away; times 1e6 it is exactly 100514.5.
+    const fine: Named = { name: "Gate", pan: 0.10051449999999999, tilt: 5, zoom: 1 };
+    const { h } = setup([fine]);
+    h.presets.set("Gate", { pan: 0.200515, tilt: 5, zoom: 1 });
+    const { handoff } = await run(h, "commission_verify");
+    expect(handoff.verify).toEqual({ passed: false, failed: [{ param: "preset:Gate", desired: JSON.stringify(at(fine)), observed: JSON.stringify({ pan: 0.200515, tilt: 5, zoom: 1 }) }] });
+  });
+
+  test("a final stored-preset read that throws after a parameter write and a save rolls the parameter back and signs the failure", async () => {
+    let storedReads = 0;
+    const { h, log } = setup([door], (path) => { if (path === stored && ++storedReads === 3) throw new Error("socket closed"); return undefined; });
+    writeFileSync(join(h.root, "specs/presets.yaml"), "spec: camspec/0.1\nname: presets\nparams:\n  Image.I0.Appearance.Rotation: '180'\npresets:\n  Door: { pan: 10, tilt: -5, zoom: 100 }\n");
+    const write = (value: string) => `/axis-cgi/param.cgi?action=update&Image.I0.Appearance.Rotation=${value}`;
+    const { out, handoff } = await run(h);
+    expect(log).toEqual([...prepared, write("180"), moveTo(door), position, status, save("Door"), stored, write("0"), position]);
+    expect(receipts(h)).toEqual([
+      ["allow", "preview: 1 params, 1 presets, and 0 scenarios", undefined],
+      ["allow", "client-confirmed preview seq 1", undefined],
+      ["allow", "wrote Image.I0.Appearance.Rotation", "device_acknowledged"],
+      moved("Door"), ["allow", "settled for preset Door: pan 10 tilt -5 zoom 100", undefined], saved("Door"),
+      ["allow", "rolled back Image.I0.Appearance.Rotation", "device_acknowledged"],
+      ["allow", "verification FAILED", undefined],
+      ["allow", `handoff ${basename(out.handoff)}`, undefined],
+    ]);
+    expect(out).toMatchObject({ passed: false, rolled_back: true, rollback_verified: true });
+    expect(h.state["Image.I0.Appearance.Rotation"]).toBe("0");
+    expect([...h.presets]).toEqual([["Door", at(door)]]);
+    expect(handoff.applied).toEqual([{ param: "Image.I0.Appearance.Rotation", previous: "0", desired: "180" }, applied(door)]);
+    expect(handoff.verify).toEqual({ passed: false, failed: [{ param: "preset:Door", desired: "Door", observed: null }] });
+    expect(handoff.rollback).toEqual({ performed: true, verified: true });
+  });
+
+  test("a position read one step inside the tolerance does not authorize a save the stored record could fail", async () => {
+    // Measured: a head that read tilt -60.03 was stored at -60.031250, which is 0.10125 from a spec tilt of -59.93.
+    const edge: Named = { name: "Door", pan: 10, tilt: -59.93, zoom: 100 };
+    const { h, log } = setup([edge], (path) => path === position ? { ok: true, body: "pan=10.00\ntilt=-60.03\nzoom=100\nautofocus=on" } : undefined);
+    const { out, handoff } = await run(h);
+    expect(log).toEqual([...prepared, moveTo(edge), ...reads(8), ...closing]);
+    expect(receipts(h)).toEqual(framed(out, 1, [moved("Door"), ["allow", "settle FAILED for preset Door: off target; last read pan 10 tilt -60.03 zoom 100; save not sent", undefined]]));
+    expect([...h.presets]).toEqual([]);
+    expect(handoff.applied).toEqual([]);
+    expect(handoff.verify).toEqual({ passed: false, failed: [{ param: "preset:Door", desired: JSON.stringify(edge), observed: null }] });
+
+    // 0.09 from the spec on the same read is inside, and is saved.
+    const inside: Named = { ...edge, tilt: -59.94 };
+    const ok = setup([inside], (path) => path === position ? { ok: true, body: "pan=10.00\ntilt=-60.03\nzoom=100\nautofocus=on" } : path === status ? { ok: true, body: "moving=no\nautofocus=on" } : undefined);
+    await ok.h.handlers.commission_apply!({ camera: "cam", spec: "presets", approve: true });
+    expect(ok.log.slice(prepared.length, -closing.length)).toEqual([moveTo(inside), position, status, save("Door")]);
+  });
+
+  test.each([
+    ["a colon", "Gate:East", '"Gate:East"'], ["32 characters", "G".repeat(32), `"${"G".repeat(32)}"`], ["a line break", "Gate\nEast", '"Gate\\nEast"'],
+    ["a non-ASCII letter", `Caf${String.fromCharCode(0xe9)}`, '"Caf\\u00e9"'], ["a no-break space", `Gate${String.fromCharCode(0xa0)}East`, '"Gate\\u00a0East"'], ["a zero-width space", `Do${String.fromCharCode(0x200b)}or`, '"Do\\u200bor"'],
+    ["a trailing line break", "Gate\n", '"Gate\\n"'], ["no characters", "", '""'], ["a double quote", 'Gate"1', '"Gate\\"1"'],
+    ["a less-than sign", "Gate<1", '"Gate<1"'], ["a greater-than sign", "Gate>1", '"Gate>1"'], ["a tilde", "Gate~1", '"Gate~1"'],
+  ])("a preset name with %s is refused when the spec is loaded, by plan, apply and verify, before any camera request", async (_label, name, shown) => {
+    // The rejected name is shown quoted with its escapes visible, so it cannot break the line or hide a character.
+    const message = `preset ${shown} name must be 1 to 31 printable ASCII characters without " < > ~ :`;
+    expect(message).toMatch(/^[\x20-\x7e]*$/);
+    for (const tool of ["commission_plan", "commission_apply", "commission_verify"]) {
+      const { h, log } = setup([{ ...door, name }]);
+      const result = await h.handlers[tool]!({ camera: "cam", spec: "presets", approve: true });
+      expect(result).toMatchObject({ content: [{ text: message }], isError: true });
+      expect(log).toEqual([]);
+      expect(receipts(h)).toEqual([["allow", `FAILED: ${message}`, undefined]]);
+      expect(h.confirms).toEqual([]);
+      expect(readdirSync(h.root)).toEqual(["specs"]);
+    }
+  });
+
+  test("a 31-character ASCII name with a comma, an equals sign and spaces is saved under that name and verified", async () => {
+    const long: Named = { ...door, name: "Dock, bay=2 north side, door 12" };
+    expect(long.name).toHaveLength(31);
+    const { h, log } = setup([long]);
+    const { handoff } = await run(h);
+    expect(log.filter((path) => path.includes("setserverpresetname="))).toEqual([save(encodeURIComponent(long.name))]);
+    expect([...h.presets]).toEqual([[long.name, at(long)]]);
+    expect(handoff.applied).toEqual([applied(long)]);
+    expect(handoff.verify).toEqual({ passed: true, failed: [] });
+  });
+
+  test("commission_verify: a reply with only its header line does not satisfy a preset named like the header", async () => {
+    const header: Named = { name: "Preset Positions for camera 1", pan: 0, tilt: 0, zoom: 1 };
+    const { h, log } = setup([header]);
+    const { handoff } = await run(h, "commission_verify");
+    expect(handoff.verify).toEqual({ passed: false, failed: [{ param: `preset:${header.name}`, desired: header.name, observed: null }] });
+    expect(log).toEqual([metadata, ...closing]);
+  });
+
+  test("onTarget: 0.1 degrees and 2 zoom units are inside, pan is compared around the circle", () => {
+    const spec = { pan: 0, tilt: -60, zoom: 769 };
+    expect(onTarget({ pan: 0, tilt: -60.03, zoom: 768 }, spec)).toBeTrue(); // the measured settle of this very move
+    expect(onTarget({ pan: 0.1, tilt: -60.1, zoom: 771 }, spec)).toBeTrue();
+    expect(onTarget({ pan: -0.1, tilt: -59.9, zoom: 767 }, spec)).toBeTrue();
+    expect(onTarget({ pan: 0.11, tilt: -60, zoom: 769 }, spec)).toBeFalse();
+    expect(onTarget({ pan: -0.11, tilt: -60, zoom: 769 }, spec)).toBeFalse();
+    expect(onTarget({ pan: 0, tilt: -60.11, zoom: 769 }, spec)).toBeFalse();
+    expect(onTarget({ pan: 0, tilt: -59.89, zoom: 769 }, spec)).toBeFalse();
+    expect(onTarget({ pan: 0, tilt: -60, zoom: 772 }, spec)).toBeFalse();
+    expect(onTarget({ pan: 0, tilt: -60, zoom: 766 }, spec)).toBeFalse();
+    expect(onTarget({ pan: 180, tilt: 0, zoom: 1 }, { pan: -180, tilt: 0, zoom: 1 })).toBeTrue();
+    expect(onTarget({ pan: -179.95, tilt: 0, zoom: 1 }, { pan: 179.95, tilt: 0, zoom: 1 })).toBeTrue();
+    expect(onTarget({ pan: -179.9, tilt: 0, zoom: 1 }, { pan: 179.9, tilt: 0, zoom: 1 })).toBeFalse();
+    expect(onTarget({ pan: 180, tilt: 0, zoom: 1 }, { pan: 0, tilt: 0, zoom: 1 })).toBeFalse();
+    // Only pan goes around the circle: a tilt one whole turn away is not on target.
+    expect(onTarget({ pan: 0, tilt: 180, zoom: 1 }, { pan: 0, tilt: -180, zoom: 1 })).toBeFalse();
+    expect(onTarget({ pan: 0, tilt: 360, zoom: 1 }, { pan: 0, tilt: 0, zoom: 1 })).toBeFalse();
+    // Compared in whole millionths of a degree, the precision of a stored record: 0.1 is inside, one millionth more is not.
+    expect(onTarget({ pan: 0.1, tilt: 0, zoom: 1 }, { pan: 0, tilt: 0, zoom: 1 })).toBeTrue();
+    expect(onTarget({ pan: 0.100001, tilt: 0, zoom: 1 }, { pan: 0, tilt: 0, zoom: 1 })).toBeFalse();
+    expect(onTarget({ pan: 0, tilt: -60.1, zoom: 1 }, { pan: 0, tilt: -60.200001, zoom: 1 })).toBeFalse();
+    expect(onTarget({ pan: 0, tilt: 0, zoom: 1 }, { pan: 0.1000004, tilt: 0, zoom: 1 })).toBeTrue(); // a spec past six decimals is rounded to the millionth first
+    expect(onTarget({ pan: 0, tilt: 0, zoom: 1 }, { pan: 0.1000006, tilt: 0, zoom: 1 })).toBeFalse();
+    // Exact millionths: 0.10051449999999999 is 0.100514, although times 1e6 it is exactly 100514.5 and would round up.
+    expect(onTarget({ pan: 0.200515, tilt: 0, zoom: 1 }, { pan: 0.10051449999999999, tilt: 0, zoom: 1 })).toBeFalse();
+    expect(onTarget({ pan: 0.200514, tilt: 0, zoom: 1 }, { pan: 0.10051449999999999, tilt: 0, zoom: 1 })).toBeTrue();
+    expect(onTarget({ pan: -0.05, tilt: -0.000001, zoom: 1 }, { pan: 0.05, tilt: 0.099999, zoom: 1 })).toBeTrue();
+    expect(onTarget({ pan: -0.05, tilt: -0.000002, zoom: 1 }, { pan: 0.05, tilt: 0.099999, zoom: 1 })).toBeFalse();
+    // A coordinate too large for whole millionths is never on target, even against itself.
+    expect(onTarget({ pan: 1e21, tilt: 0, zoom: 1 }, { pan: 1e21, tilt: 0, zoom: 1 })).toBeFalse();
+    expect(onTarget({ pan: 0, tilt: 0, zoom: 1 }, { pan: 1e21, tilt: 0, zoom: 1 })).toBeFalse();
+    expect(onTarget({ pan: 3.6e21, tilt: 0, zoom: 1 }, { pan: 2, tilt: 0, zoom: 1 })).toBeFalse();
+    expect(onTarget({ pan: 0, tilt: 1e9, zoom: 1 }, { pan: 0, tilt: 1e9, zoom: 1 })).toBeFalse();
+    expect(onTarget({ pan: 999999999.95, tilt: 0, zoom: 1 }, { pan: 999999999.9, tilt: 0, zoom: 1 })).toBeTrue();
+    expect(onTarget({ pan: 0, tilt: 0, zoom: Infinity }, { pan: 0, tilt: 0, zoom: Infinity })).toBeFalse();
+    // The settle's margin: the two-decimal read -60.03 was stored as -60.031250, outside 0.1 of a spec tilt of -59.93.
+    const edge = { pan: 0, tilt: -59.93, zoom: 768 };
+    expect(onTarget({ pan: 0, tilt: -60.03, zoom: 768 }, edge)).toBeTrue();
+    expect(onTarget({ pan: 0, tilt: -60.03, zoom: 768 }, edge, 0.01)).toBeFalse();
+    expect(onTarget({ pan: 0, tilt: -60.03125, zoom: 768 }, edge)).toBeFalse();
+    expect(onTarget({ pan: 0.09, tilt: -60.02, zoom: 768 }, edge, 0.01)).toBeTrue();
+    expect(onTarget({ pan: 0.090001, tilt: -60.02, zoom: 768 }, edge, 0.01)).toBeFalse();
+    expect(onTarget({ pan: 179.96, tilt: -60.02, zoom: 768 }, { ...edge, pan: -179.95 }, 0.01)).toBeTrue();
+    expect(onTarget({ pan: 179.95, tilt: -60.02, zoom: 768 }, { ...edge, pan: -179.95 }, 0.01)).toBeFalse();
+  });
+
+  test("the reply parsers read the captured replies and refuse what they cannot read", () => {
+    expect(parsePresetRecords("Preset Positions for camera 1\r\npresetposno2=Gate:pan=143.256653:tilt=-31.757507:zoom=100\r\npresetposno1=Door:pan=0.000000:tilt=-60.031250:zoom=768\r\n")).toEqual([
+      { name: "Gate", pan: 143.256653, tilt: -31.757507, zoom: 100 }, { name: "Door", pan: 0, tilt: -60.03125, zoom: 768 },
+    ]);
+    expect(parsePresetRecords("Preset Positions for camera 1")).toEqual([]);
+    const header = "Preset Positions for camera 1";
+    expect(parsePresetRecords(`${header}\npresetposno7=Dock, bay=2:pan=4:tilt=5:zoom=6\npresetposno12=Gate:pan=1:tilt=2:zoom=3\n\n`)).toEqual([{ name: "Dock, bay=2", pan: 4, tilt: 5, zoom: 6 }, { name: "Gate", pan: 1, tilt: 2, zoom: 3 }]);
+    expect(parsePresetRecords("Preset Positions for camera 12")).toEqual([]);
+    const record = "presetposno1=Gate:pan=1:tilt=2:zoom=3";
+    // A `:` in the name part, a slot used twice, or a camera number that is not a channel makes the whole inventory unreadable.
+    for (const body of [
+      `${header}\npresetposno1=a:pan=1:tilt=2:zoom=3:pan=4:tilt=5:zoom=6`, `${header}\npresetposno1=Gate:East:pan=1:tilt=2:zoom=3`,
+      `${header}\n${record}\npresetposno1=Dock:pan=4:tilt=5:zoom=6`, `${header}\n${record}\npresetposno01=Dock:pan=4:tilt=5:zoom=6`,
+      `Preset Positions for camera 0\n${record}`, `Preset Positions for camera 01\n${record}`, "Preset Positions for camera 0",
+      `${header}\npresetposno0=Gate:pan=1:tilt=2:zoom=3`,
+    ]) expect(parsePresetRecords(body)).toBeNull();
+    // Framing: no blank line, no bare carriage return. Numbers: at most five integer digits and six decimals.
+    for (const body of [
+      `\n${header}\n${record}`, `${header}\n\n${record}`, `${header}\r\n\r\n${record}\r\n`, `${header}\npresetposno1=partial\rpresetposno2=Gate:pan=1:tilt=2:zoom=3`, `${header}\r${record}`, `${header}\n${record}\r`,
+      `${header}\npresetposno1=Gate:pan=123456:tilt=2:zoom=3`, `${header}\npresetposno1=Gate:pan=1:tilt=2.0000001:zoom=3`, `${header}\npresetposno1=Gate:pan=1:tilt=2:zoom=3600000000000000000000`,
+    ]) expect(parsePresetRecords(body)).toBeNull();
+    expect(parsePresetRecords(`${header}\npresetposno1=Gate:pan=-12345.123456:tilt=2:zoom=19999`)).toEqual([{ name: "Gate", pan: -12345.123456, tilt: 2, zoom: 19999 }]);
+
+    // The four replies as the camera sends them (CRLF): each parses with or without its last line end, and not with a blank line inside.
+    const real = {
+      inventory: "Preset Positions for camera 1\r\npresetposno2=Gate:pan=143.256653:tilt=-31.757507:zoom=100\r\n",
+      status: "moving=no\r\nautofocus=on\r\n",
+      position: "pan=0.00\r\ntilt=-60.03\r\nzoom=768\r\nfocus=5051\r\nbrightness=5000\r\nautofocus=on\r\n",
+      limits: "MinPan=-180\r\nMaxPan=180\r\nMinTilt=-90\r\nMaxTilt=20\r\nMinZoom=1\r\nMaxZoom=9999\r\nMinIris=1\r\nMaxIris=9999\r\nMinFocus=1200\r\nMaxFocus=9999\r\nMinFieldAngle=20\r\nMaxFieldAngle=609\r\nMinBrightness=1\r\nMaxBrightness=9999\r\n",
+    };
+    const parsed = (body: string) => [parsePresetRecords(body), parseMoving(body), parseSettlePosition(body), parseLimits(body)];
+    const expected = {
+      inventory: [[{ name: "Gate", pan: 143.256653, tilt: -31.757507, zoom: 100 }], null, null, null],
+      status: [null, [], null, null],
+      position: [null, null, { pan: 0, tilt: -60.03, zoom: 768 }, null],
+      limits: [null, null, null, { minPan: -180, maxPan: 180, minTilt: -90, maxTilt: 20, minZoom: 1, maxZoom: 9999 }],
+    };
+    for (const key of ["inventory", "status", "position", "limits"] as const) {
+      expect(parsed(real[key])).toEqual(expected[key]);
+      expect(parsed(real[key].slice(0, -2))).toEqual(expected[key]);
+      expect(parsed(real[key].replace("\r\n", "\r\n\r\n"))).toEqual([null, null, null, null]);
+      expect(parsed(real[key].replace("\r\n", "\n\n"))).toEqual([null, null, null, null]);
+    }
+    for (const body of ["", "pan=1\ntilt=2", "pan=1\ntilt=2\nzoom=3\nzoom=3", "pan=1\ntilt=2\nzoom=x", "pan=123456\ntilt=2\nzoom=3", "pan=1.0000001\ntilt=2\nzoom=3", "pan=1 \ntilt=2\nzoom=3", "pan=1\ntilt=2\nzoom=3\nplease retry", "pan=1\ntilt=2\rzoom=3\nzoom=3", "pan=1\ntilt=0x10\nzoom=3", "pan=1\ntilt=2\nzoom=1e2", "pan=+1\ntilt=2\nzoom=3"]) expect(parseSettlePosition(body)).toBeNull();
+    for (const body of [
+      "", "\n", "<html>Unavailable</html>", "Error: denied", record, `${record}\n${header}`, `Preset Positions for camera X\n${record}`, `${header} \n${record}`,
+      `${header}\n${record}\nDoor moved`, `${header}\n${record}\n${header}`, `${header}\npresetposno1=Gate`, `${header}\npresetposno1=Gate:pan=1:tilt=2:zoom=x`,
+      `${header}\n${record} trailing`, `${header}\npresetposnoX=Gate:pan=1:tilt=2:zoom=3`, `${header}\npresetposno1=Gate:pan=1e3:tilt=2:zoom=3`,
+    ]) expect(parsePresetRecords(body)).toBeNull();
+
+    expect(parseMoving("moving=no\nautofocus=on")).toEqual([]);
+    expect(parseMoving("moving=pan tilt zoom\r\nautofocus=on\r\n")).toEqual(["pan", "tilt", "zoom"]);
+    expect(parseMoving("moving=focus\nautofocus=on")).toEqual(["focus"]);
+    expect(parseMoving("moving=pan focus\nautofocus=on")).toEqual(["pan", "focus"]);
+    // As the camera sends it: one space after the last axis, none after "no".
+    expect(parseMoving("moving=pan tilt zoom \r\nautofocus=on\r\n")).toEqual(["pan", "tilt", "zoom"]);
+    expect(parseMoving("moving=focus \r\nautofocus=on\r\n")).toEqual(["focus"]);
+    for (const value of ["no ", " no", "no\f", "pan  tilt", "pan\ttilt", " pan", "pan \f", "focus  "]) expect(parseMoving(`moving=${value}\r\nautofocus=on\r\n`)).toBeNull();
+    for (const body of ["autofocus=on", "moving=\nautofocus=on", "moving=no\nmoving=pan", "Error: denied", "moving=pan,tilt", "moving=focus iris", "moving=no pan", "moving=No", "moving=no no", "moving=focus focus", "moving=pan tilt pan", "<html>\nmoving=no\n</html>", "moving=no\nplease retry", "moving=no\nautofocus=on\nautofocus=on", "moving=no\n=on", "moving=no\n1x=on", "moving=<b>no</b>", "moving=no\r\nautofocus=on\rmoving=pan\r\n", "moving=no\n\nautofocus=on", "\nmoving=no"]) expect(parseMoving(body)).toBeNull();
+
+    const captured = "MinPan=-180\nMaxPan=180\nMinTilt=-90\nMaxTilt=20\nMinZoom=1\nMaxZoom=9999\nMinIris=1\n";
+    expect(parseLimits(captured)).toEqual({ minPan: -180, maxPan: 180, minTilt: -90, maxTilt: 20, minZoom: 1, maxZoom: 9999 });
+    expect(parseLimits(captured.replaceAll("\n", "\r\n"))).toEqual({ minPan: -180, maxPan: 180, minTilt: -90, maxTilt: 20, minZoom: 1, maxZoom: 9999 });
+    for (const body of [captured.replace("MaxZoom=9999\n", ""), captured.replace("MinTilt=-90", "MinTilt=low"), `${captured}MaxPan=90\n`, `MaxPan=90\n${captured}`, `${captured}MinZoom=1\n`, `${captured}MaxTilt=high\n`, "", `<html>\n${captured}</html>`, `${captured}please retry\n`, `${captured}MinIris=2\n`, captured.replace("MinIris=1", "MinIris=<1>"), captured.replace("MaxZoom=9999", "MaxZoom=100000"), captured.replace("MaxTilt=20", "MaxTilt=20.0000001"), captured.replace("MaxPan=180\n", "MaxPan=180\n\n"), captured.replace("MinIris=1\n", "MinIris=1\rMaxZoom=5\n")]) expect(parseLimits(body)).toBeNull();
+  });
 });
 
 describe("commission approval asks the person", () => {
@@ -2896,14 +3603,14 @@ test("commission preset move failure: a move the camera answers with an Error li
   const failed = [{ param: "preset:Dock", desired: JSON.stringify({ name: "Dock", pan: 10, tilt: -5, zoom: 100 }), observed: null }];
   const metadata = "commission_apply cam GET /axis-cgi/param.cgi?action=list&group=Brand.ProdShortName,Brand.ProdFullName,Brand.ProdNbr,Properties.Firmware.Version,Properties.System.SerialNumber";
   const move = "commission_apply cam GET /axis-cgi/com/ptz.cgi?pan=10&tilt=-5&zoom=100";
-  const allowed = [metadata, move, "commission_apply cam GET /axis-cgi/com/ptz.cgi?query=presetposcam", "commission_apply cam GET /axis-cgi/com/ptz.cgi?query=position"];
+  const allowed = [metadata, move, "commission_apply cam GET /axis-cgi/com/ptz.cgi?query=limits", "commission_apply cam GET /axis-cgi/com/ptz.cgi?query=presetposcamdata", "commission_apply cam GET /axis-cgi/com/ptz.cgi?query=position"];
   expect([out.passed, out.failed, out.rolled_back, out.rollback_verified]).toEqual([false, failed, false, null]);
   expect(requests.filter((request) => !allowed.includes(request))).toEqual([]);
   expect(requests.filter((request) => request === metadata).length).toBe(2);
   expect(requests.filter((request) => request.includes("/axis-cgi/com/ptz.cgi?pan="))).toEqual([move]);
   expect(requests.filter((request) => request.includes("setserverpresetname="))).toEqual([]);
   expect(requests.filter((request) => request.includes(" POST "))).toEqual([]);
-  expect([...h.presets]).toEqual([]);
+  expect([...h.presets.keys()]).toEqual([]);
   const name = basename(out.handoff);
   expect(h.receipts.map(({ tool, decision, detail, evidence }) => [tool, decision, detail, evidence])).toEqual([
     ["commission_apply", "allow", "preview: 0 params, 1 presets, and 0 scenarios", undefined],
@@ -2963,6 +3670,7 @@ test("commission approval residual: the form carries the AOA warning, the previe
       device: { id: "cam", model: "AXIS TEST", firmware: "1.2.3", serial: "serial" },
       params: [{ param: "Image.I0.Appearance.Rotation", current: "0", desired: "180" }],
       presets: [],
+      presets_to_save: [],
       scenarios: [],
       aoa_config_sha256: null,
       aoa_warning: "AOA application unavailable; scenarios skipped",

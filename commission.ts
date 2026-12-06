@@ -13,6 +13,16 @@ import { createHash, createPublicKey, randomUUID, sign as edSign, verify as edVe
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join, resolve, sep } from "node:path";
 
+// Maintainer ruling 2026-12-05: provisional, measured on one AXIS Q6358-LE (AXIS OS 12.9.57).
+const PRESET_TOLERANCE = { degrees: 0.1, zoom: 2 };
+// The cadence sendPreset already uses (receipts-aar/actions.ts).
+const SETTLE_READS = 8;
+// As above: sendPreset's wait between position reads.
+const SETTLE_SLEEP_MS = 1000;
+// One step of the two-decimal `query=position` read, taken off the tolerance before a save to allow for the
+// rounding of that read. The stored-record check afterwards uses the full tolerance.
+const SETTLE_MARGIN_DEGREES = 0.01;
+
 type Policy = { tools: string[]; cameras: string[]; ptz?: unknown; config?: { groups: string[]; remediate?: boolean; aoa?: boolean } };
 type Camera = { ptz: boolean };
 type Preset = { name: string; pan: number; tilt: number; zoom: number };
@@ -30,6 +40,7 @@ type EventNotification = { topic: string; timestamp?: string | number; received?
 type Observation = { window_seconds: number; started: string; finished: string; fired: Record<string, { count: number; first: string | null; last: string | null }>; warnings: string[] };
 type ReceiptHead = { seq: number; hash: string };
 type PtzPosition = { pan: number; tilt: number; zoom: number };
+type PtzLimits = { minPan: number; maxPan: number; minTilt: number; maxTilt: number; minZoom: number; maxZoom: number };
 type ReferenceFrame = { file: string; sha256: string; captured_before: string; captured_after: string }
   | { state: "failed"; reason: "snapshot rate limited" | "snapshot failed" | "not a complete JPEG" };
 type Scene = {
@@ -91,6 +102,8 @@ export type CommissionDeps = {
   clockCheck: (tool: string, camera: string) => Promise<ClockResult>;
   /** Asks the person to confirm an approved write; null = confirmed, else the denial reason. */
   confirm: Confirm;
+  /** Waits between preset settle reads; absent → Bun.sleep. */
+  sleep?: (ms: number) => Promise<unknown>;
 };
 
 export function parsePtzPosition(body: string): PtzPosition | null {
@@ -106,6 +119,93 @@ export function parsePtzPosition(body: string): PtzPosition | null {
   }
   return position.pan !== undefined && position.tilt !== undefined && position.zoom !== undefined
     ? { pan: position.pan, tilt: position.tilt, zoom: position.zoom } : null;
+}
+
+// A camera reply in the preset path is used only when the whole reply matches the expected form (framing, line
+// pattern, bounded numbers); anything else is unreadable.
+
+/** The lines of a reply, ended by LF or CRLF; null when the reply is empty, has an empty line, or a line holds a bare line-end character. */
+function replyLines(body: string): string[] | null {
+  const lines = body.replace(/(?:\r?\n)+$/, "").split(/\r?\n/);
+  return lines.some((line) => !line || /[\r\n]/.test(line)) ? null : lines;
+}
+
+// A number the camera reports: at most five integer digits (zoom reaches 19999 with digital zoom) and six
+// decimals (what the camera stores).
+const NUM = String.raw`-?\d{1,5}(?:\.\d{1,6})?`;
+const cameraNumber = (text: string | undefined) => text !== undefined && new RegExp(`^${NUM}$`).test(text) ? Number(text) : NaN;
+// Slots start at 1 (AXIS preset numbers). No `:` in the name part: AXIS does not allow one in a preset name, so a
+// record with more than the three fields is not a record.
+const PRESET_RECORD = new RegExp(`^presetposno([1-9]\\d*)=([^:]*):pan=(${NUM}):tilt=(${NUM}):zoom=(${NUM})$`);
+
+/** The stored presets in a `query=presetposcamdata` reply; null unless it is the header line followed only by records, each in its own slot (never "absent"). */
+export function parsePresetRecords(body: string): Preset[] | null {
+  const [header, ...lines] = replyLines(body) ?? [];
+  if (header === undefined || !/^Preset Positions for camera [1-9]\d*$/.test(header)) return null;
+  const records: Preset[] = [];
+  const slots = new Set<string>();
+  for (const line of lines) {
+    const match = PRESET_RECORD.exec(line);
+    if (!match || slots.has(match[1]!)) return null;
+    slots.add(match[1]!);
+    records.push({ name: match[2]!, pan: Number(match[3]), tilt: Number(match[4]), zoom: Number(match[5]) });
+  }
+  return records;
+}
+
+/** The fields of a `key=value` reply (`query=position`, `query=status`, `query=limits`); null unless every line is one such field and no key repeats. */
+function parseFields(body: string): Map<string, string> | null {
+  const lines = replyLines(body);
+  if (!lines) return null;
+  const fields = new Map<string, string>();
+  for (const line of lines) {
+    const match = /^([A-Za-z]\w*)=([^<>]*)$/.exec(line);
+    if (!match || fields.has(match[1]!)) return null;
+    fields.set(match[1]!, match[2]!);
+  }
+  return fields;
+}
+
+/** The axes a `query=status` reply reports moving (`moving=no` → none); null unless its `moving` field is `no` or the four captured axis names, each at most once. */
+export function parseMoving(body: string): string[] | null {
+  const moving = parseFields(body)?.get("moving");
+  if (moving === undefined) return null;
+  if (moving === "no") return [];
+  // As captured: axis names one space apart, with one space after the last. No other byte is allowed in the value.
+  if (!/^(?:pan|tilt|zoom|focus)(?: (?:pan|tilt|zoom|focus))* ?$/.test(moving)) return null;
+  const axes = moving.trimEnd().split(" ");
+  return new Set(axes).size === axes.length ? axes : null;
+}
+
+/** The pan, tilt and zoom bounds in a `query=limits` reply; null unless each of the six is there as a number. */
+export function parseLimits(body: string): PtzLimits | null {
+  const fields = parseFields(body);
+  if (!fields) return null;
+  const value = (key: string) => cameraNumber(fields.get(key));
+  const limits = { minPan: value("MinPan"), maxPan: value("MaxPan"), minTilt: value("MinTilt"), maxTilt: value("MaxTilt"), minZoom: value("MinZoom"), maxZoom: value("MaxZoom") };
+  return Object.values(limits).every(Number.isFinite) ? limits : null;
+}
+
+/** The head position in a `query=position` reply, for the settle; null unless the whole reply is fields and pan, tilt and zoom are each a camera number. */
+export function parseSettlePosition(body: string): PtzPosition | null {
+  const fields = parseFields(body);
+  const position = { pan: cameraNumber(fields?.get("pan")), tilt: cameraNumber(fields?.get("tilt")), zoom: cameraNumber(fields?.get("zoom")) };
+  return Object.values(position).every(Number.isFinite) ? position : null;
+}
+
+/** PRESET_TOLERANCE less `margin` degrees, compared in whole millionths of a degree (the precision the camera stores), pan around the circle. */
+export function onTarget(position: PtzPosition, preset: PtzPosition, margin = 0): boolean {
+  // toFixed rounds the exact value to six decimals, and dropping the point gives that as an integer; multiplying
+  // the binary float by 1e6 first can land on the wrong millionth. From 1e9 up the result is NaN, which makes every
+  // comparison false, so the pair is not on target: toFixed stops giving plain decimals at 1e21. Camera numbers are
+  // bounded where they are read, so this matters only for spec values (a spec may hold any finite number). Zoom
+  // needs no bound: its comparison is already false unless both values are finite and within the tolerance.
+  const millionths = (degrees: number) => Math.abs(degrees) < 1e9 ? Number(degrees.toFixed(6).replace(".", "")) : NaN;
+  const allowed = millionths(PRESET_TOLERANCE.degrees) - millionths(margin);
+  const pan = Math.abs(millionths(position.pan) - millionths(preset.pan)) % 360_000_000;
+  return Math.min(pan, 360_000_000 - pan) <= allowed
+    && Math.abs(millionths(position.tilt) - millionths(preset.tilt)) <= allowed
+    && Math.abs(position.zoom - preset.zoom) <= PRESET_TOLERANCE.zoom;
 }
 
 const TOP_KEYS = ["spec", "name", "applies_to", "params", "presets", "scenarios", "observe"];
@@ -142,6 +242,11 @@ export function readCommissionSpec(root: string, ref: string): { spec: Spec; sha
   const presetMap = doc.presets ?? {};
   if (!presetMap || typeof presetMap !== "object" || Array.isArray(presetMap)) throw new Error("presets must map names to absolute positions");
   const presets = Object.entries(presetMap).map(([name, value]) => {
+    // Maintainer ruling 2026-12-05. AXIS documents `setserverpresetname` as at most 31 characters
+    // without " < > ~ :, and its plain-text preset replies as ISO-8859-1, which this server decodes as UTF-8. ASCII
+    // closes both directions: a stored name with any non-ASCII byte decodes to a string with a non-ASCII character,
+    // so it can never equal an ASCII spec name, and an ASCII stored name decodes unchanged.
+    if (!/^[\x20-\x7e]{1,31}$/.test(name) || /["<>~:]/.test(name)) throw new Error(`preset ${JSON.stringify(name).replace(/[^\x20-\x7e]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"))} name must be 1 to 31 printable ASCII characters without " < > ~ :`);
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`preset '${name}' must be an object`);
     const p = value as Record<string, unknown>;
     if (Object.keys(p).some((key) => !["pan", "tilt", "zoom"].includes(key)) || ![p.pan, p.tilt, p.zoom].every((v) => typeof v === "number" && Number.isFinite(v))) throw new Error(`preset '${name}' requires finite pan, tilt, and zoom numbers`);
@@ -349,6 +454,15 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
       track_count: t.tracks.items.length, view: { recorded: t.tracks.view, current }, scenarios: r.scenarios, warnings, note: REPLAY_NOTE,
     };
   };
+  // Exact values: JSON escapes plus visible \uXXXX for invisible code points, never truncated.
+  const quoted = (value: unknown) => escapeInvisible(JSON.stringify(String(value)));
+  // For the preset reads, where a read that fails, throws or carries an `Error` line is "unreadable", not an exception.
+  const readBody = async (tool: string, camera: string, path: string): Promise<string | null> => {
+    try {
+      const r = await d.vapix(tool, camera, path);
+      return r.ok && !/^Error/m.test(r.body) ? r.body : null;
+    } catch { return null; }
+  };
   const prepare = async (tool: string, camera: string, ref: string, approve = false, tracks?: string) => {
     const loaded = readCommissionSpec(d.root, ref);
     const reason = validateParams(loaded.spec);
@@ -362,7 +476,28 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
     const plan = Object.entries(loaded.spec.params).filter(([param, desired]) => live.params[param] !== desired).map(([param, desired]) => ({ param, current: live.params[param] ?? null, desired }));
     const aoa = await loadAoa(tool, camera, loaded.spec.scenarios);
     const replayed = tracks === undefined ? null : await replayTracks(tool, camera, loaded, tracks);
-    return { ...loaded, cameraMeta, plan, presets: d.cameras[camera]!.ptz ? loaded.spec.presets : [], aoa, replay: replayed };
+    const presets = d.cameras[camera]!.ptz ? loaded.spec.presets : [];
+    let presetsToSave = presets;
+    // Maintainer ruling 2026-12-05: a target outside the limits, or a name already stored at another position, is
+    // refused before the person is asked; a name already stored at the spec position is left alone.
+    if (approve && presets.length) {
+      const limitsBody = await readBody(tool, camera, "/axis-cgi/com/ptz.cgi?query=limits");
+      const limits = limitsBody === null ? null : parseLimits(limitsBody);
+      if (!limits) throw new Error("DENIED: PTZ limits could not be read; nothing written");
+      for (const preset of presets) {
+        if (preset.pan < limits.minPan || preset.pan > limits.maxPan || preset.tilt < limits.minTilt || preset.tilt > limits.maxTilt || preset.zoom < limits.minZoom || preset.zoom > limits.maxZoom) throw new Error(`DENIED: preset ${quoted(preset.name)} is outside the camera's PTZ limits; nothing written`);
+      }
+      const storedBody = await readBody(tool, camera, "/axis-cgi/com/ptz.cgi?query=presetposcamdata");
+      const stored = storedBody === null ? null : parsePresetRecords(storedBody);
+      if (!stored) throw new Error("DENIED: stored presets could not be read; nothing written");
+      presetsToSave = presets.filter((preset) => {
+        const records = stored.filter((record) => record.name === preset.name);
+        if (records.length > 1) throw new Error(`DENIED: more than one stored preset is named ${quoted(preset.name)}; nothing written`);
+        if (records.length && !onTarget(records[0]!, preset)) throw new Error(`DENIED: preset ${quoted(preset.name)} already exists on the camera at a different position (pan ${records[0]!.pan}, tilt ${records[0]!.tilt}, zoom ${records[0]!.zoom}); nothing written`);
+        return !records.length;
+      });
+    }
+    return { ...loaded, cameraMeta, plan, presets, presetsToSave, aoa, replay: replayed };
   };
   const checkParams = async (tool: string, camera: string, spec: Spec, force = false): Promise<Failure[]> => {
     const groups = [...new Set(Object.keys(spec.params).map((param) => param.split(".")[0]!))];
@@ -377,9 +512,16 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
   const check = async (tool: string, camera: string, prepared: Awaited<ReturnType<typeof prepare>>, force = false) => {
     const failed = await checkParams(tool, camera, prepared.spec, force);
     if (prepared.presets.length) {
-      const r = await d.vapix(tool, camera, "/axis-cgi/com/ptz.cgi?query=presetposcam");
-      const names = r.ok ? r.body.split(/\r?\n/).map((line) => line.slice(line.indexOf("=") + 1).trim()).filter(Boolean) : [];
-      for (const preset of prepared.presets) if (!r.ok || !names.some((name) => name === preset.name || name.endsWith(`,${preset.name}`))) failed.push({ param: `preset:${preset.name}`, desired: preset.name, observed: null });
+      // Maintainer ruling 2026-12-05: a preset passes on the camera's stored position for that exact name; no recall is sent.
+      // An unreadable reply fails every spec preset here; it does not throw past the rollback and the handoff.
+      const body = await readBody(tool, camera, "/axis-cgi/com/ptz.cgi?query=presetposcamdata");
+      const records = body === null ? null : parsePresetRecords(body);
+      const coordinates = ({ pan, tilt, zoom }: PtzPosition) => JSON.stringify({ pan, tilt, zoom });
+      for (const preset of prepared.presets) {
+        const stored = (records ?? []).filter((record) => record.name === preset.name);
+        if (stored.length !== 1) failed.push({ param: `preset:${preset.name}`, desired: preset.name, observed: stored.length ? "more than one stored preset has this name" : null });
+        else if (!onTarget(stored[0]!, preset)) failed.push({ param: `preset:${preset.name}`, desired: coordinates(preset), observed: coordinates(stored[0]!) });
+      }
     }
     const warnings = prepared.aoa.warning ? [prepared.aoa.warning] : [];
     const scenarios: ScenarioResult[] = [];
@@ -575,25 +717,26 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
   const scenarioOutput = (scenarios: ScenarioResult[]) => scenarios.map((scenario) => ({ ...scenario, readback_diff: scenario.readback_diff.map((detail) => detail.startsWith("AOA ") ? deviceText(detail) : detail) }));
   const verifyOutput = (verify: { passed: boolean; failed: Failure[] }) => ({ ...verify, failed: verify.failed.map((failure) => failure.param.startsWith("scenario:") && failure.observed?.startsWith("AOA ") ? { ...failure, observed: deviceText(failure.observed) } : failure) });
   const observationOutput = (observation: Observation | null) => observation && ({ ...observation, warnings: observation.warnings.map((warning) => /^(event stream error:|event observation failed:)/.test(warning) ? deviceText(warning) : warning) });
-  // Everything an approval covers: spec bytes, device, the live diff, preset destinations, scenarios, the AOA
+  // Everything an approval covers: spec bytes, device, the live diff, preset destinations and which will be saved, scenarios, the AOA
   // configuration a deploy would replace, and the notes and location the signed handoff records.
   const approvalView = (camera: string, p: Awaited<ReturnType<typeof prepare>>, notes?: string, location?: string) => ({
-    camera, spec_sha256: p.sha256, device: p.cameraMeta, params: p.plan, presets: p.presets,
+    camera, spec_sha256: p.sha256, device: p.cameraMeta, params: p.plan, presets: p.presets, presets_to_save: p.presetsToSave.map((preset) => preset.name),
     scenarios: p.aoa.plan.map((item) => ({ ...item, spec: p.spec.scenarios.find((scenario) => scenario.name === item.name) })),
     aoa_config_sha256: p.aoa.config ? d.sha256(p.aoa.config) : null, aoa_warning: p.aoa.warning ?? null,
     notes: notes ?? null, location: location ?? null,
     ...(p.replay ? { replay: p.replay } : {}),
   });
   const confirmText = (camera: string, ref: string, p: Awaited<ReturnType<typeof prepare>>, notes?: string, location?: string) => {
-    // Exact values: JSON escapes plus visible \uXXXX for invisible code points, never truncated.
-    const t = (value: unknown) => escapeInvisible(JSON.stringify(String(value)));
+    const t = quoted;
     const lines = [`Apply camspec ${t(p.spec.name)} (${t(ref)}, sha256 ${p.sha256.slice(0, 12)}) to camera ${camera} (${t(p.cameraMeta.model)}, serial ${t(p.cameraMeta.serial)})`];
     lines.push(p.plan.length ? "Parameter changes:" : "Parameter changes: none");
     for (const item of p.plan) lines.push(`- ${t(item.param)}: ${item.current === null ? "(missing)" : t(item.current)} → ${t(item.desired)}`);
-    if (p.presets.length) {
+    if (p.presetsToSave.length) {
       lines.push("Presets: the camera will physically move to each position and save it there:");
-      for (const preset of p.presets) lines.push(`- ${t(preset.name)}: pan ${preset.pan}, tilt ${preset.tilt}, zoom ${preset.zoom}`);
+      for (const preset of p.presetsToSave) lines.push(`- ${t(preset.name)}: pan ${preset.pan}, tilt ${preset.tilt}, zoom ${preset.zoom}`);
     }
+    const alreadyStored = p.presets.filter((preset) => !p.presetsToSave.includes(preset));
+    if (alreadyStored.length) lines.push(`Presets already stored at the spec position (not moved): ${alreadyStored.map((preset) => `${t(preset.name)} (spec pan ${preset.pan}, tilt ${preset.tilt}, zoom ${preset.zoom})`).join(", ")}`);
     if (p.aoa.plan.length) {
       lines.push("Analytics scenarios to deploy (replaces the camera's AOA configuration with these merged in):");
       for (const item of p.aoa.plan) {
@@ -693,12 +836,32 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
         if (!ok) { writeFailed = { param: item.param, desired: item.desired, observed: item.current }; break; }
         applied.push({ param: item.param, previous: item.current, desired: item.desired });
       }
-      if (!writeFailed) for (const preset of p.presets) {
+      if (!writeFailed) for (const preset of p.presetsToSave) {
         const move = await d.vapix("commission_apply", camera, `/axis-cgi/com/ptz.cgi?pan=${preset.pan}&tilt=${preset.tilt}&zoom=${preset.zoom}`);
         const moved = move.ok && !/^Error/m.test(move.body);
         d.receipt("commission_apply", { ...params, preset: preset.name, operation: "move" }, "allow", moved ? `moved for preset ${preset.name}` : `move FAILED for preset ${preset.name}`, undefined, moved ? "device_acknowledged" : "unknown");
         if (!moved) { writeFailed = { param: `preset:${preset.name}`, desired: JSON.stringify(preset), observed: null }; break; }
-        const set = await d.vapix("commission_apply", camera, `/axis-cgi/com/ptz.cgi?setserverpresetname=${encodeURIComponent(preset.name)}`);
+        // Settle: a preset stores where the head is when the save arrives (measured 2026-12-05), so the save waits
+        // until the head reads on target with pan, tilt and zoom idle. Focus may still be hunting.
+        let last: PtzPosition | null = null, why = "";
+        for (let read = 0; read < SETTLE_READS; read++) {
+          if (read) await (d.sleep ?? Bun.sleep)(SETTLE_SLEEP_MS);
+          const positionBody = await readBody("commission_apply", camera, "/axis-cgi/com/ptz.cgi?query=position");
+          const position = positionBody === null ? null : parseSettlePosition(positionBody);
+          if (!position) { why = "position unreadable"; break; }
+          last = position;
+          if (!onTarget(position, preset, SETTLE_MARGIN_DEGREES)) { why = "off target"; continue; }
+          const statusBody = await readBody("commission_apply", camera, "/axis-cgi/com/ptz.cgi?query=status");
+          const moving = statusBody === null ? null : parseMoving(statusBody);
+          if (!moving) { why = "movement status unreadable"; break; }
+          if (moving.some((axis) => axis === "pan" || axis === "tilt" || axis === "zoom")) { why = "still moving"; continue; }
+          why = "";
+          break;
+        }
+        const lastRead = last ? `pan ${last.pan} tilt ${last.tilt} zoom ${last.zoom}` : null;
+        d.receipt("commission_apply", { ...params, preset: preset.name, operation: "settle" }, "allow", why ? `settle FAILED for preset ${preset.name}: ${why}; ${lastRead ? `last read ${lastRead}` : "no position read"}; save not sent` : `settled for preset ${preset.name}: ${lastRead}`);
+        if (why) { writeFailed = { param: `preset:${preset.name}`, desired: JSON.stringify(preset), observed: null }; break; }
+        const set = await d.vapix("commission_apply", camera, `/axis-cgi/com/ptzconfig.cgi?setserverpresetname=${encodeURIComponent(preset.name)}`);
         const saved = set.ok && !/^Error/m.test(set.body);
         d.receipt("commission_apply", { ...params, preset: preset.name, operation: "save" }, "allow", saved ? `saved preset ${preset.name}` : `save FAILED for preset ${preset.name}`, undefined, saved ? "device_acknowledged" : "unknown");
         if (!saved) { writeFailed = { param: `preset:${preset.name}`, desired: JSON.stringify(preset), observed: null }; break; }
