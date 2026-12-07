@@ -3954,3 +3954,43 @@ test("commission spec and hard-deny gates: an invalid spec or a hard-denied para
   ]);
   expect(helpers, "valid").toEqual({ clock: [], snapshot: [], observe: [], config: [["commission_apply", "cam", ["Image"]]], actuationChecks: 0, snapshotChecks: 0 });
 });
+
+
+test("commission preset checks, second pass: a number with no digits or a trailing point, a header or record with leading text, a value with one angle bracket and a preset name with DEL or a control character are refused, and pan more than a turn away is compared around the circle", () => {
+  const header = "Preset Positions for camera 1";
+  const record = "presetposno1=Door:pan=0.000000:tilt=-60.031250:zoom=768";
+  const limits = "MinPan=-180\nMaxPan=180\nMinTilt=-90\nMaxTilt=20\nMinZoom=1\nMaxZoom=9999\nMinIris=1\n";
+
+  expect([
+    parseSettlePosition("pan=\ntilt=0\nzoom=1"),
+    parseSettlePosition("pan=.5\ntilt=0\nzoom=1"),
+    parseSettlePosition("pan=0\ntilt=-\nzoom=1"),
+  ]).toEqual([null, null, null]);
+  expect([
+    parseSettlePosition("pan=12.\ntilt=0\nzoom=1"),
+    parsePresetRecords(header + "\npresetposno1=Door:pan=12.:tilt=0:zoom=1"),
+    parsePresetRecords(header + "\npresetposno1=Door:pan=--1:tilt=0:zoom=1"),
+  ]).toEqual([null, null, null]);
+  expect(parsePresetRecords("x" + header + "\n" + record)).toBeNull();
+  expect(parsePresetRecords(header + "\nx" + record)).toBeNull();
+  expect([
+    parseLimits(limits + "MaxIris=9999>\n"),
+    parseLimits(limits + "MaxIris=<9999\n"),
+  ]).toEqual([null, null]);
+
+  const root = mkdtempSync(join(tmpdir(), "onvif-preset-names-"));
+  try {
+    mkdirSync(join(root, "specs"));
+    writeFileSync(join(root, "specs", "named.yaml"), 'spec: camspec/0.1\nname: named\npresets:\n  "Gate\\u007f": { pan: 0, tilt: 0, zoom: 1 }\n');
+    expect(() => readCommissionSpec(root, "named")).toThrow('preset "Gate\\u007f" name must be 1 to 31 printable ASCII characters without " < > ~ :');
+    writeFileSync(join(root, "specs", "named.yaml"), 'spec: camspec/0.1\nname: named\npresets:\n  "Gate\\u001f": { pan: 0, tilt: 0, zoom: 1 }\n');
+    expect(() => readCommissionSpec(root, "named")).toThrow('preset "Gate\\u001f" name must be 1 to 31 printable ASCII characters without " < > ~ :');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  expect([
+    onTarget({ pan: 180, tilt: 0, zoom: 1 }, { pan: -220, tilt: 0, zoom: 1 }),
+    onTarget({ pan: 180, tilt: 0, zoom: 1 }, { pan: -539.95, tilt: 0, zoom: 1 }),
+  ]).toEqual([false, true]);
+});
