@@ -3994,3 +3994,34 @@ test("commission preset checks, second pass: a number with no digits or a traili
     onTarget({ pan: 180, tilt: 0, zoom: 1 }, { pan: -539.95, tilt: 0, zoom: 1 }),
   ]).toEqual([false, true]);
 });
+
+test("commission reply trim: a position, status, limits or stored-preset reply followed by any length of trailing LF or CRLF is read, a long run of line ends before a last character is refused, and only LF and CRLF are trimmed", () => {
+  const position = { pan: 1, tilt: 2, zoom: 3 };
+  const limits = { minPan: -180, maxPan: 180, minTilt: -90, maxTilt: 20, minZoom: 1, maxZoom: 9999 };
+  const record = [{ name: "Door", pan: 0, tilt: -60.03125, zoom: 768 }];
+  const replies = (e: string) => {
+    const trailing = e.repeat(1_000_000);
+    return [
+      parseSettlePosition(["pan=1", "tilt=2", "zoom=3"].join(e) + trailing),
+      parseMoving("moving=no" + trailing),
+      parseLimits(["MinPan=-180", "MaxPan=180", "MinTilt=-90", "MaxTilt=20", "MinZoom=1", "MaxZoom=9999"].join(e) + trailing),
+      parsePresetRecords(["Preset Positions for camera 1", "presetposno1=Door:pan=0.000000:tilt=-60.031250:zoom=768"].join(e) + trailing),
+    ];
+  };
+
+  expect(replies("\n")).toEqual([position, [], limits, record]);
+  expect(replies("\r\n")).toEqual([position, [], limits, record]);
+  expect([
+    parseSettlePosition("\n".repeat(20_000) + "x"),
+    parsePresetRecords("\r\n".repeat(20_000) + "x"),
+  ]).toEqual([null, null]);
+  expect([
+    parseSettlePosition("pan=1\r\ntilt=2\r\nzoom=3\r\n\n\r\n"),
+    parseSettlePosition("pan=1\ntilt=2\nzoom=3\n\r\n\n"),
+    parseSettlePosition("pan=1\ntilt=2\nzoom=3\t"),
+    parseSettlePosition("pan=1\ntilt=2\nzoom=3\r\r\n"),
+    parseSettlePosition("pan=1\ntilt=2\nzoom=3\r"),
+    parseSettlePosition("pan=1\ntilt=2\nzoom=3 \n"),
+    parseMoving("moving=no\r\n\n\n"),
+  ]).toEqual([position, position, null, null, null, null, []]);
+}, 30000);

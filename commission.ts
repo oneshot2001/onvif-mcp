@@ -126,7 +126,9 @@ export function parsePtzPosition(body: string): PtzPosition | null {
 
 /** The lines of a reply, ended by LF or CRLF; null when the reply is empty, has an empty line, or a line holds a bare line-end character. */
 function replyLines(body: string): string[] | null {
-  const lines = body.replace(/(?:\r?\n)+$/, "").split(/\r?\n/);
+  let end = body.length;
+  while (end > 0 && body[end - 1] === "\n") end -= body[end - 2] === "\r" ? 2 : 1;
+  const lines = body.slice(0, end).split(/\r?\n/);
   return lines.some((line) => !line || /[\r\n]/.test(line)) ? null : lines;
 }
 
