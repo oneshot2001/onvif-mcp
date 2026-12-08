@@ -17,7 +17,7 @@ const valid = JSON.stringify({ groups: ["Image"], params: { "Image.X": "saved" }
 const input = { camera: "cam", param: "Image.X", approve: true };
 const tools = ["config_drift", "config_remediate"] as const;
 function unreadable(tool: typeof tools[number], output: any, chain: any[][], calls: any[][]) {
-  expect(output).toEqual({ content: [{ type: "text", text: "baseline unreadable" }] });
+  expect(output).toEqual({ content: [{ type: "text", text: tool === "config_drift" ? "baseline unreadable" : "DENIED: baseline unreadable" }], isError: true });
   expect(chain).toEqual([[tool, tool === "config_drift" ? { camera: "cam" } : input,
     tool === "config_drift" ? "allow" : "deny", "baseline unreadable"]]);
   expect(calls).toEqual([]);
@@ -89,7 +89,7 @@ for (const tool of tools) {
     const h = configHarness(root);
     const output = await h.handlers[tool]!(input);
     expect(output).toEqual({ content: [{ type: "text", text: tool === "config_drift"
-      ? "no baseline. Ask the person whether this camera's current config is known-good before running config_baseline." : "DENIED: no baseline" }] });
+      ? "no baseline. Ask the person whether this camera's current config is known-good before running config_baseline." : "DENIED: no baseline" }], ...(tool === "config_drift" ? {} : { isError: true }) });
     expect(h.chain).toEqual([[tool, tool === "config_drift" ? { camera: "cam" } : input,
       tool === "config_drift" ? "allow" : "deny", "no baseline"]]);
     expect(h.calls).toEqual([]);

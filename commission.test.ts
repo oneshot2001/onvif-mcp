@@ -2005,7 +2005,7 @@ observe: { seconds: 1 }
     try {
       const result = await h.handlers.commission_apply!({ camera: "cam", spec: "door", approve: true });
       expect(result.content[0]!.text).toBe("DENIED: agent has no ptz grant");
-      expect(result).toMatchObject({ isError: false });
+      expect(result).toMatchObject({ isError: true });
       expect(h.receipts).toEqual([expect.objectContaining({ tool: "commission_apply", decision: "deny", detail: "agent has no ptz grant" })]);
       expect(actuation).toHaveBeenCalledTimes(1);
       for (const spy of spies) expect(spy).not.toHaveBeenCalled();
@@ -2803,7 +2803,7 @@ describe("commission presets: saved after the head stops, verified against the s
   async function expectRefused(s: ReturnType<typeof setup>, reason: string, requests: string[]) {
     const before = [...s.h.presets];
     const result = await s.h.handlers.commission_apply!({ camera: "cam", spec: "presets", approve: true });
-    expect(result).toMatchObject({ content: [{ text: `DENIED: ${reason}` }], isError: false });
+    expect(result).toMatchObject({ content: [{ text: `DENIED: ${reason}` }], isError: true });
     expect(s.log).toEqual(requests);
     expect(receipts(s.h)).toEqual([["deny", reason, undefined]]);
     expect(s.h.confirms).toEqual([]);
@@ -3160,7 +3160,7 @@ describe("commission presets: saved after the head stops, verified against the s
     const { h, log } = setup([door], (path) => path === limits && ++limitReads === 2 ? { ok: true, body: "<html>Unavailable</html>" } : undefined);
     const result = await h.handlers.commission_apply!({ camera: "cam", spec: "presets", approve: true });
     const reason = "PTZ limits could not be read; nothing written";
-    expect(result).toMatchObject({ content: [{ text: `DENIED: ${reason}` }], isError: false });
+    expect(result).toMatchObject({ content: [{ text: `DENIED: ${reason}` }], isError: true });
     expect(log).toEqual([metadata, limits, stored, metadata, limits]);
     expect(receipts(h)).toEqual([
       ["allow", "preview: 0 params, 1 presets, and 0 scenarios", undefined], ["allow", "client-confirmed preview seq 1", undefined], ["deny", reason, undefined],
@@ -3863,14 +3863,14 @@ test("commission spec and hard-deny gates: an invalid spec or a hard-denied para
   const scenario = "  - name: door-motion\n    type: motion\n    objects: [human]\n    area: [[-0.9,-0.9],[0.9,-0.9],[0.9,0.9],[-0.9,0.9]]\n";
   const areaError = "scenario 'door-motion' area must contain at least 3 normalized [x,y] points";
   const cases = [
-    { name: "version", spec: "spec: camspec/0.2\nname: version\nparams:\n  Image.I0.Appearance.Rotation: '180'\n", text: "spec must be 'camspec/0.1'", isError: true },
-    { name: "number", body: "params:\n  Image.I0.Appearance.Rotation: 180\n", text: "params must map parameter names to string values", isError: true },
-    { name: "outside", body: `scenarios:\n${scenario.replace("[0.9,-0.9]", "[1.5,-0.9]")}`, text: areaError, isError: true },
-    { name: "below", body: `scenarios:\n${scenario.replace("[0.9,-0.9]", "[0.9,-1.5]")}`, text: areaError, isError: true },
-    { name: "twice", body: `scenarios:\n${scenario}${scenario}`, text: "duplicate scenario name 'door-motion'", isError: true },
-    { name: "unknown", body: `scenarios:\n${scenario}    color: red\n`, text: "scenario 'door-motion' has unknown key(s): color", isError: true },
-    { name: "remote", body: "params:\n  RemoteService.Enabled: 'yes'\n", text: "DENIED: param 'RemoteService.Enabled' is hard-denied", isError: false },
-    { name: "root", body: "params:\n  Image.I0.RootPath: '/var'\n", text: "DENIED: param 'Image.I0.RootPath' is hard-denied", isError: false },
+    { name: "version", spec: "spec: camspec/0.2\nname: version\nparams:\n  Image.I0.Appearance.Rotation: '180'\n", text: "spec must be 'camspec/0.1'", failure: true },
+    { name: "number", body: "params:\n  Image.I0.Appearance.Rotation: 180\n", text: "params must map parameter names to string values", failure: true },
+    { name: "outside", body: `scenarios:\n${scenario.replace("[0.9,-0.9]", "[1.5,-0.9]")}`, text: areaError, failure: true },
+    { name: "below", body: `scenarios:\n${scenario.replace("[0.9,-0.9]", "[0.9,-1.5]")}`, text: areaError, failure: true },
+    { name: "twice", body: `scenarios:\n${scenario}${scenario}`, text: "duplicate scenario name 'door-motion'", failure: true },
+    { name: "unknown", body: `scenarios:\n${scenario}    color: red\n`, text: "scenario 'door-motion' has unknown key(s): color", failure: true },
+    { name: "remote", body: "params:\n  RemoteService.Enabled: 'yes'\n", text: "DENIED: param 'RemoteService.Enabled' is hard-denied", failure: false },
+    { name: "root", body: "params:\n  Image.I0.RootPath: '/var'\n", text: "DENIED: param 'Image.I0.RootPath' is hard-denied", failure: false },
   ];
   const setup = (name: string, spec: string) => {
     const h = harness();
@@ -3933,13 +3933,13 @@ test("commission spec and hard-deny gates: an invalid spec or a hard-denied para
     const result = await h.handlers.commission_apply!(params);
     // Include requests queued by the refusal for the next event-loop turn.
     await new Promise((resolve) => setImmediate(resolve));
-    const expected = { content: [{ type: "text", text: c.text }], isError: c.isError };
+    const expected = { content: [{ type: "text", text: c.text }], isError: true };
     expect(result, c.name).toEqual(expected);
     expect(requests, c.name).toEqual([]);
     expect(helpers, c.name).toEqual({ clock: [], snapshot: [], observe: [], config: [], actuationChecks: 1, snapshotChecks: 0 });
     expect(h.confirms, c.name).toEqual([]);
     expect(receipts, c.name).toEqual([
-      ["commission_apply", params, c.isError ? "allow" : "deny", c.isError ? `FAILED: ${c.text}` : c.text.slice("DENIED: ".length), undefined, undefined],
+      ["commission_apply", params, c.failure ? "allow" : "deny", c.failure ? `FAILED: ${c.text}` : c.text.slice("DENIED: ".length), undefined, undefined],
     ]);
     expect([
       readdirSync(h.root), readdirSync(join(h.root, "specs")), readFileSync(join(h.root, "specs", `${c.name}.yaml`), "utf8"),

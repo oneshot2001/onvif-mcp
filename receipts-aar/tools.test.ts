@@ -408,6 +408,7 @@ function outputText(output: any): string {
 }
 function denial(h: { chain: any[][] }, output: any, tool: string, params: object, reason: string) {
   expect(outputText(output).split("\n")[0]).toBe(`DENIED: ${reason}`);
+  expect(output.isError).toBe(true);
   expect(h.chain).toEqual([[tool, params, "deny", reason]]);
 }
 

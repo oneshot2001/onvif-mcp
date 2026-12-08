@@ -33,7 +33,7 @@ test("config_remediate approval: a missing live value is shown as missing", asyn
 
 test.each(["the person did not confirm (decline)", "this client cannot ask the person to confirm (no form elicitation); approved writes need an interactive client"])("config_remediate approval: a refusal (%s) writes nothing", async (reason) => {
   const h = configHarness(root, { confirm: async () => reason });
-  expect(await h.handlers.config_remediate!(input)).toEqual({ content: [{ type: "text", text: `DENIED: ${reason}` }] });
+  expect(await h.handlers.config_remediate!(input)).toEqual({ content: [{ type: "text", text: `DENIED: ${reason}` }], isError: true });
   expect(writes(h.calls)).toEqual([]);
   expect(h.chain.map((row) => [row[2], row[3]])).toEqual([["allow", "preview: would set Image.X: live → saved"], ["deny", reason]]);
 });
@@ -41,7 +41,7 @@ test.each(["the person did not confirm (decline)", "this client cannot ask the p
 test("config_remediate approval: a value changed while the person is confirming is denied with nothing written", async () => {
   let h: ReturnType<typeof configHarness>;
   h = configHarness(root, { confirm: async () => { h.liveParams["Image.X"] = "other"; return null; } });
-  expect(await h.handlers.config_remediate!(input)).toEqual({ content: [{ type: "text", text: "DENIED: Image.X or its baseline changed while waiting for confirmation; nothing written, dry-run again" }] });
+  expect(await h.handlers.config_remediate!(input)).toEqual({ content: [{ type: "text", text: "DENIED: Image.X or its baseline changed while waiting for confirmation; nothing written, dry-run again" }], isError: true });
   expect(h.calls).toEqual(confirmedCalls("cam", "Image.X"));
   expect(h.chain.at(-1)!.slice(2, 4)).toEqual(["deny", "Image.X or its baseline changed while waiting for confirmation; nothing written, dry-run again"]);
 });
@@ -74,7 +74,9 @@ test("config_remediate approval: a call cancelled while waiting for the camera l
   while (!h.chain.some((row) => String(row[3]).startsWith("client-confirmed"))) await new Promise((resolve) => setTimeout(resolve, 1));
   cancel.abort();
   held();
-  expect((await pending).content[0].text).toBe("DENIED: the call was cancelled while waiting for the camera; nothing written");
+  const result = await pending;
+  expect(result.content[0].text).toBe("DENIED: the call was cancelled while waiting for the camera; nothing written");
+  expect(result.isError).toBe(true);
   expect(writes(h.calls)).toEqual([]);
 });
 
@@ -85,7 +87,7 @@ test("config_remediate approval: a re-read that fails after the person confirms 
   const readReply = { ok: true, body: "root.Image.Y=other" };
   const h = configHarness(root, { readReply, confirm: async () => { readReply.ok = false; return null; } });
   const result = await h.handlers.config_remediate!(input);
-  expect(result).toEqual({ content: [{ type: "text", text: "DENIED: live config re-read failed after confirmation; nothing written" }] });
+  expect(result).toEqual({ content: [{ type: "text", text: "DENIED: live config re-read failed after confirmation; nothing written" }], isError: true });
   expect(h.calls.find((call) => call[0] === "confirm")![2]).toBe('Set "Image.X" on camera cam\nfrom: (missing)\nto:   "saved" (the saved baseline value)');
   expect(writes(h.calls).map((call) => call.slice(1, 4))).toEqual([
     ["config_remediate", "cam", "/axis-cgi/param.cgi?action=list&group=Image.X"],

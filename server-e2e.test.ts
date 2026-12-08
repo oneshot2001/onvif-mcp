@@ -133,8 +133,9 @@ async function startServer(agent: string | undefined, curlExit = 7, cameraOverri
     chain: () => readFileSync(join(root, "receipts", "chain.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line)),
     async call(name: string, args: Record<string, unknown> = {}) {
       const result = await callRaw(name, args);
-      expect(result.isError).not.toBe(true);
-      return (result.content as Array<{ type: string; text?: string }>).filter((part) => part.type === "text").map((part) => part.text).join("\n");
+      const text = (result.content as Array<{ type: string; text?: string }>).filter((part) => part.type === "text").map((part) => part.text).join("\n");
+      expect(result.isError === true).toBe(text.startsWith("DENIED: "));
+      return text;
     },
   };
 }

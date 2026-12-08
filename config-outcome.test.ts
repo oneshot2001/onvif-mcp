@@ -49,7 +49,7 @@ for (const approve of [false, true]) {
     const input = { camera: "cam", param: "Image.Y", approve };
     expect(await h.handlers.config_remediate!(input)).toEqual({ content: [
       { type: "text", text: "DENIED: param 'Image.Y' not in baseline" },
-    ] });
+    ], isError: true });
     expect(h.chain).toEqual([["config_remediate", input, "deny", "param 'Image.Y' not in baseline"]]);
     expect(h.calls).toEqual([]);
   });
@@ -100,7 +100,7 @@ for (const scenario of ["appears without grant", "appears with grant", "fresh cr
     if (scenario === "appears without grant") {
       expect(output).toEqual({ content: [
         { type: "text", text: "DENIED: baseline exists; agent 'test' has no rebaseline grant" },
-      ] });
+      ], isError: true });
       expect(h.chain).toEqual([["config_baseline", input, "deny", "baseline exists; agent 'test' has no rebaseline grant"]]);
       expect(fs.readFileSync(file)).toEqual(competingBytes);
     } else {

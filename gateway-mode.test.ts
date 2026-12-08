@@ -148,7 +148,7 @@ describe("tier denial", () => {
       const policy = { test: { tools: ["config_remediate"], cameras: ["cam"], config: { groups: ["Image"], remediate: true } } };
       const h = configHarness(root, { policy, tierDenied: (tool, camera) => `credential tier for '${tool}' withheld by the vault: admin until P4 (${camera})` });
       const input = { camera: "cam", param: "Image.X", approve: true };
-      expect(await h.handlers.config_remediate!(input)).toEqual({ content: [{ type: "text", text: "DENIED: credential tier for 'config_remediate' withheld by the vault: admin until P4 (cam)" }] });
+      expect(await h.handlers.config_remediate!(input)).toEqual({ content: [{ type: "text", text: "DENIED: credential tier for 'config_remediate' withheld by the vault: admin until P4 (cam)" }], isError: true });
       expect(h.chain).toEqual([["config_remediate", input, "deny", "credential tier for 'config_remediate' withheld by the vault: admin until P4 (cam)"]]);
       expect(h.calls).toEqual([]);
     } finally { rmSync(root, { recursive: true, force: true }); }

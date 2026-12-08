@@ -22,7 +22,7 @@ function baseline(params = { "Image.X": "saved" } as Record<string, string>, gro
 }
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 function denied(h: ReturnType<typeof configHarness>, tool: string, input: unknown, output: unknown, reason: string) {
-  expect(output).toEqual({ content: [{ type: "text", text: `DENIED: ${reason}` }] });
+  expect(output).toEqual({ content: [{ type: "text", text: `DENIED: ${reason}` }], isError: true });
   expect(h.chain).toEqual([[tool, input, "deny", reason]]);
   expect(h.calls).toEqual([]);
 }

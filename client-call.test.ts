@@ -98,8 +98,9 @@ exit 7
         name, arguments: args,
         ...(toolUseId === undefined ? {} : { _meta: { "claudecode/toolUseId": toolUseId } }),
       });
-      expect(result.isError).not.toBe(true);
-      return (result.content as Array<{ type: string; text?: string }>).filter((part) => part.type === "text").map((part) => part.text).join("\n");
+      const text = (result.content as Array<{ type: string; text?: string }>).filter((part) => part.type === "text").map((part) => part.text).join("\n");
+      expect(result.isError === true).toBe(text.startsWith("DENIED: "));
+      return text;
     },
   };
 }

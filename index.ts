@@ -535,7 +535,7 @@ const confirm = makeConfirm(server.server);
 
 server.tool("list_cameras", "List cameras this agent may access, with live device info", {}, TOOL_HINTS.list_cameras, async () => {
   const deny = allowed("list_cameras");
-  if (deny) { receipt("list_cameras", {}, "deny", deny); return { content: [{ type: "text", text: `DENIED: ${deny}` }] }; }
+  if (deny) { receipt("list_cameras", {}, "deny", deny); return { content: [{ type: "text", text: `DENIED: ${deny}` }], isError: true }; }
   const visible = policy[AGENT]!.cameras;
   const out: string[] = [];
   // Labelled: agents copied the case from "Model=AXIS Q6325-LE" when the line read "q6325: Model=…".
@@ -547,7 +547,7 @@ server.tool("list_cameras", "List cameras this agent may access, with live devic
 server.tool("clock_check", "Read the camera clock offset against this host (host sync not checked) and device-reported NTP status",
   { camera: cameraId.describe("camera id from list_cameras") }, TOOL_HINTS.clock_check, async ({ camera }) => {
   const deny = allowed("clock_check", camera);
-  if (deny) { receipt("clock_check", { camera }, "deny", deny); return { content: [{ type: "text", text: `DENIED: ${deny}` }] }; }
+  if (deny) { receipt("clock_check", { camera }, "deny", deny); return { content: [{ type: "text", text: `DENIED: ${deny}` }], isError: true }; }
   const result = await clockCheck("clock_check", camera, { now: Date.now, vapixPost });
   const text = formatClock(camera, result);
   const { detail, resultHash, evidence } = clockReceipt(camera, result);
@@ -562,7 +562,7 @@ server.tool("get_snapshot", "Capture a JPEG snapshot from a camera; returns the 
   if (deny) {
     receipt("get_snapshot", { camera }, "deny", deny);
     const aar = await emitAar("get_snapshot", camera, "camera.stream.view", {}, startedAt, { refusal: deny });
-    return { content: [{ type: "text", text: `DENIED: ${deny}${aar}` }] };
+    return { content: [{ type: "text", text: `DENIED: ${deny}${aar}` }], isError: true };
   }
   const file = join(ROOT, "receipts", `snap-${camera}-${Date.now()}-${currentInvocationId()}.jpg`);
   const parameters = { file: file.split("/").pop()! };
@@ -599,7 +599,7 @@ server.tool("ptz_preset", "Send a PTZ camera to a named preset",
   if (reason) {
     receipt("ptz_preset", { camera, preset }, "deny", reason);
     const aar = await emitAar("ptz_preset", camera, "camera.ptz.preset", { preset }, startedAt, { refusal: reason });
-    return { content: [{ type: "text", text: `DENIED: ${reason}${aar}` }] };
+    return { content: [{ type: "text", text: `DENIED: ${reason}${aar}` }], isError: true };
   }
   let result: Awaited<ReturnType<typeof sendPreset>> | undefined;
   let sent = false;
@@ -652,7 +652,7 @@ server.tool("ptz_move", "Relative PTZ move (degrees pan/tilt, zoom steps), bound
   const bound = !deny && (!cam?.ptz ? `camera '${camera}' is not PTZ` :
     ptzBound(policy[AGENT]?.ptz, pan, tilt, zoom));
   const reason = deny ?? bound ?? rateDenied("actuation");
-  if (reason) { receipt("ptz_move", { camera, pan, tilt, zoom }, "deny", reason); return { content: [{ type: "text", text: `DENIED: ${reason}` }] }; }
+  if (reason) { receipt("ptz_move", { camera, pan, tilt, zoom }, "deny", reason); return { content: [{ type: "text", text: `DENIED: ${reason}` }], isError: true }; }
   const ok = await ptzMove("ptz_move", camera, pan, tilt, zoom);
   receipt("ptz_move", { camera, pan, tilt, zoom }, "allow", ok ? `moved via ${camOf(camera).protocol}` : "transport error");
   return { content: [{ type: "text", text: ok ? `move sent to ${camera}: pan=${pan}° tilt=${tilt}° zoom=${zoom} (${camOf(camera).protocol}); request succeeded, position not read back` : "move failed" }] };
@@ -664,12 +664,12 @@ server.tool("config_baseline", "Capture allowed VAPIX parameters as the camera c
   const file = baselineFile(camera);
   const config = { agent: AGENT, rebaseline: policy[AGENT]?.config?.rebaseline };
   const deny = configDenied("config_baseline", camera) ?? tierDenied("config_baseline", camera) ?? baselineDenied(config, existsSync(file));
-  if (deny) { receipt("config_baseline", params, "deny", deny); return { content: [{ type: "text", text: `DENIED: ${deny}` }] }; }
+  if (deny) { receipt("config_baseline", params, "deny", deny); return { content: [{ type: "text", text: `DENIED: ${deny}` }], isError: true }; }
   const groups = policy[AGENT]!.config!.groups;
   if (!groups.length) {
     const reason = "no config groups are granted for baselining";
     receipt("config_baseline", params, "deny", reason);
-    return { content: [{ type: "text", text: `DENIED: ${reason}` }] };
+    return { content: [{ type: "text", text: `DENIED: ${reason}` }], isError: true };
   }
   const live = await configParams("config_baseline", camera, groups);
   if (!live.ok) { receipt("config_baseline", params, "allow", "fetch FAILED"); return { content: [{ type: "text", text: "baseline fetch failed" }] }; }
@@ -697,7 +697,7 @@ server.tool("config_baseline", "Capture allowed VAPIX parameters as the camera c
   try { rmSync(temp, { force: true }); } catch { console.error("baseline temp cleanup failed"); }
   if (raced) {
     receipt("config_baseline", params, "deny", raced);
-    return { content: [{ type: "text", text: `DENIED: ${raced}` }] };
+    return { content: [{ type: "text", text: `DENIED: ${raced}` }], isError: true };
   }
   if (!published) {
     receipt("config_baseline", params, "allow", "write FAILED");
@@ -711,16 +711,16 @@ server.tool("config_drift", "Compare live VAPIX parameters with the saved config
   { camera: cameraId }, TOOL_HINTS.config_drift, async ({ camera }) => {
   const params = { camera };
   const deny = configDenied("config_drift", camera) ?? tierDenied("config_drift", camera);
-  if (deny) { receipt("config_drift", params, "deny", deny); return { content: [{ type: "text", text: `DENIED: ${deny}` }] }; }
+  if (deny) { receipt("config_drift", params, "deny", deny); return { content: [{ type: "text", text: `DENIED: ${deny}` }], isError: true }; }
   const file = baselineFile(camera);
   if (!existsSync(file)) { receipt("config_drift", params, "allow", "no baseline"); return { content: [{ type: "text", text: "no baseline. Ask the person whether this camera's current config is known-good before running config_baseline." }] }; }
   const baseline = readBaseline(file);
-  if (!baseline) { receipt("config_drift", params, "allow", "baseline unreadable"); return { content: [{ type: "text", text: "baseline unreadable" }] }; }
+  if (!baseline) { receipt("config_drift", params, "allow", "baseline unreadable"); return { content: [{ type: "text", text: "baseline unreadable" }], isError: true }; }
   const groups = baseline.groups.filter((g) => policy[AGENT]!.config!.groups.includes(g));
   if (!groups.length) {
     const reason = "none of the baseline's groups are granted to this agent";
     receipt("config_drift", params, "deny", reason);
-    return { content: [{ type: "text", text: `DENIED: ${reason}` }] };
+    return { content: [{ type: "text", text: `DENIED: ${reason}` }], isError: true };
   }
   const base = Object.fromEntries(Object.entries(baseline.params).filter(([param]) => inGroup(param, groups)));
   const live = await configParams("config_drift", camera, groups);
@@ -741,17 +741,17 @@ server.tool("config_remediate", "Restore one drifted VAPIX parameter to its base
   { camera: cameraId, param: paramName, approve: z.boolean().optional().describe("true writes after the person confirms on their own screen; omit for a dry run") }, TOOL_HINTS.config_remediate, async ({ camera, param, approve }, extra) => {
   const params = { camera, param, approve };
   const deny = configDenied("config_remediate", camera, approve) ?? tierDenied("config_remediate", camera) ?? (approve ? rateDenied("actuation") : null);
-  if (deny) { receipt("config_remediate", params, "deny", deny); return { content: [{ type: "text", text: `DENIED: ${deny}` }] }; }
+  if (deny) { receipt("config_remediate", params, "deny", deny); return { content: [{ type: "text", text: `DENIED: ${deny}` }], isError: true }; }
   const groups = policy[AGENT]!.config!.groups;
   const offGroup = !inGroup(param, groups) ? `param '${param}' is outside allowed config groups` : null;
   const hard = hardDenied(param, inGroup) ? `param '${param}' is hard-denied` : null;
   const reason = offGroup ?? hard;
-  if (reason) { receipt("config_remediate", params, "deny", reason); return { content: [{ type: "text", text: `DENIED: ${reason}` }] }; }
+  if (reason) { receipt("config_remediate", params, "deny", reason); return { content: [{ type: "text", text: `DENIED: ${reason}` }], isError: true }; }
   const file = baselineFile(camera);
-  if (!existsSync(file)) { const reason = "no baseline"; receipt("config_remediate", params, "deny", reason); return { content: [{ type: "text", text: `DENIED: ${reason}` }] }; }
+  if (!existsSync(file)) { const reason = "no baseline"; receipt("config_remediate", params, "deny", reason); return { content: [{ type: "text", text: `DENIED: ${reason}` }], isError: true }; }
   const baseline = readBaseline(file);
-  if (!baseline) { receipt("config_remediate", params, "deny", "baseline unreadable"); return { content: [{ type: "text", text: "baseline unreadable" }] }; }
-  if (!(param in baseline.params)) { const reason = `param '${param}' not in baseline`; receipt("config_remediate", params, "deny", reason); return { content: [{ type: "text", text: `DENIED: ${reason}` }] }; }
+  if (!baseline) { receipt("config_remediate", params, "deny", "baseline unreadable"); return { content: [{ type: "text", text: "DENIED: baseline unreadable" }], isError: true }; }
+  if (!(param in baseline.params)) { const reason = `param '${param}' not in baseline`; receipt("config_remediate", params, "deny", reason); return { content: [{ type: "text", text: `DENIED: ${reason}` }], isError: true }; }
   const live = await configParams("config_remediate", camera, [param]);
   if (!live.ok) { receipt("config_remediate", params, "allow", "read FAILED"); return { content: [{ type: "text", text: "live config read failed" }] }; }
   const before = live.params[param];
@@ -766,7 +766,7 @@ server.tool("config_remediate", "Restore one drifted VAPIX parameter to its base
   // Exact values: JSON escapes plus visible \uXXXX for invisible code points, never truncated.
   const shown = (value: string | undefined) => value === undefined ? "(missing)" : escapeInvisible(JSON.stringify(value));
   const refused = await confirm(camera, `Set ${shown(param)} on camera ${camera}\nfrom: ${shown(before)}\nto:   ${shown(target)} (the saved baseline value)`, extra);
-  if (refused) { receipt("config_remediate", params, "deny", refused); return { content: [{ type: "text", text: `DENIED: ${refused}` }] }; }
+  if (refused) { receipt("config_remediate", params, "deny", refused); return { content: [{ type: "text", text: `DENIED: ${refused}` }], isError: true }; }
   receipt("config_remediate", params, "allow", `client-confirmed preview seq ${previewSeq}`);
   const release = await lockCamera(camera);
   try {
@@ -774,7 +774,7 @@ server.tool("config_remediate", "Restore one drifted VAPIX parameter to its base
   if (extra?.signal?.aborted) {
     const reason = "the call was cancelled while waiting for the camera; nothing written";
     receipt("config_remediate", params, "deny", reason);
-    return { content: [{ type: "text", text: `DENIED: ${reason}` }] };
+    return { content: [{ type: "text", text: `DENIED: ${reason}` }], isError: true };
   }
   const recheck = await configParams("config_remediate", camera, [param]);
   const rebaseline = readBaseline(file);
@@ -783,7 +783,7 @@ server.tool("config_remediate", "Restore one drifted VAPIX parameter to its base
   if (stale) {
     const reason = stale;
     receipt("config_remediate", params, "deny", reason);
-    return { content: [{ type: "text", text: `DENIED: ${reason}` }] };
+    return { content: [{ type: "text", text: `DENIED: ${reason}` }], isError: true };
   }
   const write = await vapix("config_remediate", camera, `/axis-cgi/param.cgi?action=update&${encodeURIComponent(param)}=${encodeURIComponent(target)}`);
   const after = await configParams("config_remediate", camera, [param]);
@@ -803,7 +803,7 @@ server.tool("config_remediate", "Restore one drifted VAPIX parameter to its base
 server.tool("get_receipts", "Return the caller's last N signed receipts from the chain",
   { n: z.number().int().min(1).max(100).default(5) }, TOOL_HINTS.get_receipts, async ({ n }) => {
   const deny = allowed("get_receipts");
-  if (deny) { receipt("get_receipts", { n }, "deny", deny); return { content: [{ type: "text", text: `DENIED: ${deny}` }] }; }
+  if (deny) { receipt("get_receipts", { n }, "deny", deny); return { content: [{ type: "text", text: `DENIED: ${deny}` }], isError: true }; }
   const lines = existsSync(LOG) ? selectReceipts(readFileSync(LOG, "utf8").trim().split("\n"), AGENT, n) : [];
   receipt("get_receipts", { n }, "allow", `returned ${lines.length}`);
   return { content: [{ type: "text", text: formatReceiptsText(lines) }] };

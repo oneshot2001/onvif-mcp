@@ -712,7 +712,7 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
     const deny = message.startsWith("DENIED: ");
     d.receipt(tool, params, deny ? "deny" : "allow", deny ? message.slice(8) : `FAILED: ${message}`);
     const text = value instanceof ModelMismatchError ? `spec does not apply to model ${deviceText(value.model)}` : message.startsWith("AOA ") ? deviceText(message) : message;
-    return { content: [{ type: "text" as const, text }], isError: !deny };
+    return { content: [{ type: "text" as const, text }], isError: true };
   };
   // Display copies only: finish() and receipt hashes retain the raw evidence.
   const jsonOutput = (value: unknown) => escapeInvisible(JSON.stringify(value, null, 2));
@@ -769,7 +769,7 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
     { camera: cameraId, spec: specRef, tracks: tracksRef.optional() }, TOOL_HINTS.commission_plan, async ({ camera, spec: ref, tracks }) => {
     const params = { camera, spec: ref, ...(tracks !== undefined ? { tracks } : {}) };
     const reason = denied("commission_plan", camera);
-    if (reason) { d.receipt("commission_plan", params, "deny", reason); return { content: [{ type: "text", text: `DENIED: ${reason}` }] }; }
+    if (reason) { d.receipt("commission_plan", params, "deny", reason); return { content: [{ type: "text", text: `DENIED: ${reason}` }], isError: true }; }
     try {
       const p = await prepare("commission_plan", camera, ref, false, tracks);
       const out = planOutput(p);
@@ -782,7 +782,7 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
     { camera: cameraId, spec: specRef, approve: z.boolean().describe("true writes after the person confirms the plan on their own screen; false is a dry run"), notes: z.string().max(2000).optional(), location: z.string().max(200).optional(), tracks: tracksRef.optional() }, TOOL_HINTS.commission_apply, async ({ camera, spec: ref, approve, notes, location, tracks }, extra?: { requestId?: RequestId; signal?: AbortSignal }) => {
     const params = { camera, spec: ref, approve, ...(tracks !== undefined ? { tracks } : {}) };
     const reason = denied("commission_apply", camera, approve) ?? (approve ? d.checkActuation() : null);
-    if (reason) { d.receipt("commission_apply", params, "deny", reason); return { content: [{ type: "text", text: `DENIED: ${reason}` }] }; }
+    if (reason) { d.receipt("commission_apply", params, "deny", reason); return { content: [{ type: "text", text: `DENIED: ${reason}` }], isError: true }; }
     const started = new Date().toISOString();
     const firstSeq = d.lastReceipt().seq + 1;
     let release: (() => void) | undefined;
@@ -798,14 +798,14 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
       d.receipt("commission_apply", params, "allow", `preview: ${preview.plan.length} params, ${preview.presets.length} presets, and ${preview.aoa.plan.length} scenarios`, binding);
       const previewSeq = d.lastReceipt().seq;
       const refused = await d.confirm(camera, confirmText(camera, ref, preview, notes, location), extra);
-      if (refused) { d.receipt("commission_apply", params, "deny", refused); return { content: [{ type: "text", text: `DENIED: ${refused}` }] }; }
+      if (refused) { d.receipt("commission_apply", params, "deny", refused); return { content: [{ type: "text", text: `DENIED: ${refused}` }], isError: true }; }
       d.receipt("commission_apply", params, "allow", `client-confirmed preview seq ${previewSeq}`);
       release = await lockCamera(camera);
       // Waiting for the lock lets a cancellation arrive; one that did is a denial (after this, the call runs to completion).
       if (extra?.signal?.aborted) {
         const reason = "the call was cancelled while waiting for the camera; nothing written";
         d.receipt("commission_apply", params, "deny", reason);
-        return { content: [{ type: "text", text: `DENIED: ${reason}` }] };
+        return { content: [{ type: "text", text: `DENIED: ${reason}` }], isError: true };
       }
       // Nothing has been written yet, so a plan that can no longer be rebuilt under the lock is a denial
       // (Matthew 2026-12-03), not a failed allow.
@@ -815,14 +815,14 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
         if (message.startsWith("DENIED: ")) throw e;
         const shown = e instanceof ModelMismatchError ? `spec does not apply to model ${deviceText(e.model)}` : message.startsWith("AOA ") ? deviceText(message) : message;
         d.receipt("commission_apply", params, "deny", `re-check under the camera lock failed: ${message}; nothing written`);
-        return { content: [{ type: "text", text: `DENIED: re-check under the camera lock failed: ${shown}; nothing written, dry-run again` }] };
+        return { content: [{ type: "text", text: `DENIED: re-check under the camera lock failed: ${shown}; nothing written, dry-run again` }], isError: true };
       }
       if (d.sha256(approvalView(camera, p, notes, location)) !== binding) {
         const reason = preview.replay?.view.current && p.replay && !p.replay.view.current
           ? "PTZ position could not be read under the lock, so the approved view could not be confirmed; nothing written, dry-run again"
           : "the camera or spec changed while waiting for confirmation; nothing written, dry-run again";
         d.receipt("commission_apply", params, "deny", reason);
-        return { content: [{ type: "text", text: `DENIED: ${reason}` }] };
+        return { content: [{ type: "text", text: `DENIED: ${reason}` }], isError: true };
       }
       const applied: Applied[] = [];
       let writeFailed: Failure | null = null;
@@ -924,7 +924,7 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
     { camera: cameraId, spec: specRef, notes: z.string().max(2000).optional(), location: z.string().max(200).optional() }, TOOL_HINTS.commission_verify, async ({ camera, spec: ref, notes, location }) => {
     const params = { camera, spec: ref };
     const reason = denied("commission_verify", camera);
-    if (reason) { d.receipt("commission_verify", params, "deny", reason); return { content: [{ type: "text", text: `DENIED: ${reason}` }] }; }
+    if (reason) { d.receipt("commission_verify", params, "deny", reason); return { content: [{ type: "text", text: `DENIED: ${reason}` }], isError: true }; }
     const started = new Date().toISOString();
     const firstSeq = d.lastReceipt().seq + 1;
     try {

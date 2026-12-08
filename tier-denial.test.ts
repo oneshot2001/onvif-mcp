@@ -27,7 +27,7 @@ for (const tool of tools) {
       const reason = `credential tier for '${tool}' withheld by the vault: admin until P4 (cam)`;
       const h = configHarness(root, { tierDenied: (...args) => { tierCalls.push(args); return reason; } });
       const input = { camera: "cam" };
-      expect(await h.handlers[tool]!(input)).toEqual({ content: [{ type: "text", text: `DENIED: ${reason}` }] });
+      expect(await h.handlers[tool]!(input)).toEqual({ content: [{ type: "text", text: `DENIED: ${reason}` }], isError: true });
       expect(h.chain).toEqual([[tool, input, "deny", reason]]);
       expect(h.calls).toEqual([]);
       expect(tierCalls).toEqual([[tool, "cam"]]);
@@ -59,7 +59,7 @@ for (const tool of tools) {
     });
     const input = { camera: "cam" };
     const reason = `tool '${tool}' not allowlisted for agent 'test'`;
-    expect(await h.handlers[tool]!(input)).toEqual({ content: [{ type: "text", text: `DENIED: ${reason}` }] });
+    expect(await h.handlers[tool]!(input)).toEqual({ content: [{ type: "text", text: `DENIED: ${reason}` }], isError: true });
     expect(h.chain).toEqual([[tool, input, "deny", reason]]);
     expect(h.calls).toEqual([]);
     expect(tierCalls).toEqual([]);
