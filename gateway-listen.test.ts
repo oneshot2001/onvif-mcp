@@ -122,6 +122,15 @@ describe("session router", () => {
     expect(calls).toEqual(["hello"]);
   });
 
+  test("repeated initializes keep one pending expiry timer, not one per session", async () => {
+    const { server } = serverWithEcho();
+    let live = 0, armed = 0;
+    const schedule = () => { live++; armed++; return () => { live--; }; };
+    const handle = createSessionRouter(server, { token: TOKEN, now: () => NOW, log: () => {}, schedule });
+    for (let i = 0; i < 5; i++) expect((await handle(mcpRequest(initialize))).status).toBe(200);
+    expect([armed, live]).toEqual([5, 1]);
+  });
+
   test("a non-initialize request before any session is a 400, not a crash", async () => {
     const { server } = serverWithEcho();
     const handle = createSessionRouter(server, { token: TOKEN, now: () => NOW, log: () => {} });

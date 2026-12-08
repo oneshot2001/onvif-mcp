@@ -67,18 +67,22 @@ function unauthorized(problem: string): Response {
  */
 export function createSessionRouter(
   server: McpServer,
-  opts: { token: TokenRecord; now?: () => number; log?: (line: string) => void; schedule?: (fn: () => void, ms: number) => void; onExpired?: () => void },
+  opts: { token: TokenRecord; now?: () => number; log?: (line: string) => void; schedule?: (fn: () => void, ms: number) => (() => void) | void; onExpired?: () => void },
 ): (request: Request) => Promise<Response> {
   const now = opts.now ?? Date.now;
   const log = opts.log ?? ((line) => console.error(line));
-  const schedule = opts.schedule ?? ((fn, ms) => { setTimeout(fn, ms).unref?.(); });
+  const schedule = opts.schedule ?? ((fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); });
   // After the expiry close the process exits so the unit's restart re-reads the
   // token file; a revoked or expired file then refuses startup.
   const onExpired = opts.onExpired ?? (() => process.exit(0));
   const MAX_DELAY = 2 ** 31 - 1; // setTimeout clamps anything longer to 1 ms
+  // One pending expiry timer per process: a replaced session's timer is cancelled, so
+  // frequent short sessions (one per cli.ts run) do not pile up timers and transports.
+  let cancelExpiry: (() => void) | void;
   const armExpiry = (transport: WebStandardStreamableHTTPServerTransport) => {
     const remaining = Date.parse(opts.token.expires) - now();
-    schedule(async () => {
+    cancelExpiry?.();
+    cancelExpiry = schedule(async () => {
       if (current !== transport) return;
       if (Date.parse(opts.token.expires) - now() > 0) { armExpiry(transport); return; }
       log(`gateway: token for agent ${opts.token.agent} expired; closing session ${transport.sessionId ?? "?"}`);

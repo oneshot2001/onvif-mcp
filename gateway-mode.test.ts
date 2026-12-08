@@ -100,7 +100,7 @@ describe("token expiry closes the live session", () => {
     const token: TokenRecord = { agent: "claude-main", sha256: createHash("sha256").update("s").digest("hex"), expires: "2026-10-30T12:10:00Z" };
     const lines: string[] = [];
     let exited = 0;
-    const handle = createSessionRouter(server, { token, now: () => now, log: (line) => lines.push(line), schedule: (fn, ms) => scheduled.push({ fn, ms }), onExpired: () => { exited++; } });
+    const handle = createSessionRouter(server, { token, now: () => now, log: (line) => lines.push(line), schedule: (fn, ms) => { scheduled.push({ fn, ms }); }, onExpired: () => { exited++; } });
     const headers = { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: "Bearer s" };
     const init = await handle(new Request("http://g/mcp", { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "0" } } }) }));
     const sid = init.headers.get("mcp-session-id")!;

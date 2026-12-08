@@ -1,0 +1,122 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import { createSessionRouter } from "./gateway-listen";
+
+// The gateway's own session router and bearer check in front of a stand-in tool set;
+// no camera, no onvif-mcp handlers. cli.ts runs as a child process against it.
+const TOKEN = "cli-test-token";
+const server = new McpServer({ name: "stand-in", version: "0.0.0" });
+const anything = { a: z.unknown().optional(), c: z.unknown().optional(), x: z.unknown().optional() };
+server.tool("echo", "returns its arguments as JSON", anything, async (args) => ({ content: [{ type: "text", text: JSON.stringify(args) }] }));
+server.tool("refuse", "a policy denial", anything, async () => ({ content: [{ type: "text", text: "DENIED: camera 'gate' not allowlisted for agent 'cli'" }], isError: true }));
+server.tool("break", "a failure that is not a denial", anything, async () => ({ content: [{ type: "text", text: "baseline unreadable" }], isError: true }));
+server.tool("flagfalse", "an explicit isError: false", anything, async () => ({ content: [{ type: "text", text: "ok" }], isError: false }));
+server.tool("unflagged", "an allowed reply that did not carry out the action", anything, async () => ({ content: [{ type: "text", text: "move failed: Error: PTZ unavailable" }] }));
+const route = createSessionRouter(server, {
+  token: { agent: "cli", sha256: createHash("sha256").update(TOKEN).digest("hex"), expires: "2099-01-01T00:00:00Z" }, log: () => {},
+});
+let listener: ReturnType<typeof Bun.serve>;
+let url = "";
+let reached = 0; // requests that got past the redirect stand-in
+// A call to "vanish" is lost in transit: the gateway answers 502 instead of the reply.
+beforeAll(() => {
+  listener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async (request) => {
+    if (new URL(request.url).pathname === "/hop") return new Response(null, { status: 307, headers: { location: url } });
+    reached++;
+    if (request.method === "POST" && (await request.clone().text()).includes('"name":"vanish"')) return new Response("bad gateway", { status: 502 });
+    return route(request);
+  } });
+  url = `http://127.0.0.1:${listener.port}/mcp`;
+});
+afterAll(() => listener.stop(true));
+
+async function cli(args: string[], env: Record<string, string> = { ONVIF_GATEWAY_URL: url, ONVIF_GATEWAY_TOKEN: TOKEN }, shell?: string, stdin?: string) {
+  const cmd = shell === undefined ? [process.execPath, "cli.ts", ...args] : ["/bin/sh", "-c", shell];
+  const child = Bun.spawn(cmd, { cwd: import.meta.dir, env: { PATH: process.env.PATH ?? "", ...env }, stdin: stdin === undefined ? "ignore" : new Blob([stdin]), stdout: "pipe", stderr: "pipe" });
+  const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  return { code, out, err };
+}
+
+test("cli: lists tools, sends typed arguments, and exits 0 on a reply without isError", async () => {
+  const listed = await cli([]);
+  expect(listed.code).toBe(0);
+  expect(listed.out).toBe("echo\treturns its arguments as JSON\nrefuse\ta policy denial\nbreak\ta failure that is not a denial\nflagfalse\tan explicit isError: false\nunflagged\tan allowed reply that did not carry out the action\n");
+  expect(await cli(["echo", "--a=5", "--c", "text", "--x", '{"k":[1,true]}'])).toEqual({ code: 0, out: '{"a":5,"c":"text","x":{"k":[1,true]}}\n', err: "" });
+  expect(await cli(["echo", '  {"a":"spaced"}'])).toEqual({ code: 0, out: '{"a":"spaced"}\n', err: "" });
+  expect(await cli(["echo", "--a=--literal"])).toEqual({ code: 0, out: '{"a":"--literal"}\n', err: "" });
+  expect(await cli(["echo", "-"], undefined, undefined, '{"a":"piped"}')).toEqual({ code: 0, out: '{"a":"piped"}\n', err: "" });
+  expect(await cli(["flagfalse"])).toEqual({ code: 0, out: "ok\n", err: "" });
+  expect(await cli(["unflagged"])).toEqual({ code: 0, out: "move failed: Error: PTZ unavailable\n", err: "" });
+}, 30_000);
+
+test("cli: exits 1 on any reply with isError, denial or not, and a denial stops a shell chain", async () => {
+  expect(await cli(["refuse", "--x", "1"])).toEqual({ code: 1, out: "DENIED: camera 'gate' not allowlisted for agent 'cli'\n", err: "" });
+  expect(await cli(["break"])).toEqual({ code: 1, out: "baseline unreadable\n", err: "" });
+  const chained = await cli([], { ONVIF_GATEWAY_URL: url, ONVIF_GATEWAY_TOKEN: TOKEN }, `"${process.execPath}" cli.ts refuse && echo next`);
+  expect([chained.code, chained.out]).toEqual([1, "DENIED: camera 'gate' not allowlisted for agent 'cli'\n"]);
+}, 30_000);
+
+test("cli: exits 2 with nothing on stdout for bad usage, bad JSON, a missing setting or a refused token", async () => {
+  for (const args of [["echo", "--a"], ["echo", "a"], ["echo", "--=1"], ["echo", "--a", "--x=5"], ["echo", "{not json"], ["echo", "[1]"]]) {
+    const run = await cli(args);
+    expect([args, run.code, run.out]).toEqual([args, 2, ""]);
+  }
+  for (const env of [{ ONVIF_GATEWAY_URL: url }, { ONVIF_GATEWAY_TOKEN: TOKEN }] as Array<Record<string, string>>) {
+    const run = await cli(["echo"], env);
+    expect([run.code, run.out]).toEqual([2, ""]);
+    expect(run.err).toStartWith("usage: bun cli.ts");
+  }
+  const refused = await cli(["echo"], { ONVIF_GATEWAY_URL: url, ONVIF_GATEWAY_TOKEN: "wrong" });
+  expect([refused.code, refused.out]).toEqual([2, ""]);
+  expect(refused.err).toContain("invalid token");
+}, 30_000);
+
+test("cli: the token never reaches stderr, goes only over https or loopback http with certificate checks on, and a lost reply warns against a blind retry", async () => {
+  const secret = "sentinel-secret-7f3a";
+  const lines: string[] = [];
+  for (const env of [
+    { ONVIF_GATEWAY_URL: url, ONVIF_GATEWAY_TOKEN: `${secret}\nx` },
+    { ONVIF_GATEWAY_URL: `http://gateway.invalid:8443/mcp`, ONVIF_GATEWAY_TOKEN: secret },
+    { ONVIF_GATEWAY_URL: `https://127.0.0.1:1/mcp?${secret}`, ONVIF_GATEWAY_TOKEN: secret },
+    { ONVIF_GATEWAY_URL: url, ONVIF_GATEWAY_TOKEN: secret },
+    { ONVIF_GATEWAY_URL: url.replace("http:", "https:"), ONVIF_GATEWAY_TOKEN: secret, NODE_TLS_REJECT_UNAUTHORIZED: "0" },
+    { ONVIF_GATEWAY_URL: url, ONVIF_GATEWAY_TOKEN: secret, NODE_TLS_REJECT_UNAUTHORIZED: "false" },
+    { ONVIF_GATEWAY_URL: url, ONVIF_GATEWAY_TOKEN: secret, http_proxy: "http://127.0.0.1:9" },
+    { ONVIF_GATEWAY_URL: url, ONVIF_GATEWAY_TOKEN: secret, HTTPS_PROXY: "http://127.0.0.1:9" },
+    { ONVIF_GATEWAY_URL: url, ONVIF_GATEWAY_TOKEN: secret, BUN_CONFIG_VERBOSE_FETCH: "curl" },
+    { ONVIF_GATEWAY_URL: url, ONVIF_GATEWAY_TOKEN: secret, SSL_CERT_FILE: "/dev/null" },
+    { ONVIF_GATEWAY_URL: url, ONVIF_GATEWAY_TOKEN: secret, BUN_OPTIONS: "--use-system-ca" },
+  ] as Array<Record<string, string>>) {
+    const run = await cli(["echo"], env);
+    expect([run.code, run.out]).toEqual([2, ""]);
+    expect(run.err).not.toContain(secret);
+    lines.push(run.err.trim());
+  }
+  expect(lines[0]).toBe("ONVIF_GATEWAY_TOKEN has characters a bearer token cannot carry");
+  expect(lines[1]).toBe("ONVIF_GATEWAY_URL must be https (http only on loopback)");
+  expect(lines[2]).toStartWith("could not connect to the gateway");
+  expect(lines[3]).toStartWith("could not connect to the gateway");
+  expect(lines.slice(4, 6)).toEqual(Array(2).fill("refusing to send the token with NODE_TLS_REJECT_UNAUTHORIZED set (only 1 is accepted)"));
+  expect(lines.slice(6)).toEqual(["refusing to send the token with http_proxy set", "refusing to send the token with HTTPS_PROXY set", "refusing to send the token with BUN_CONFIG_VERBOSE_FETCH set",
+    "refusing to send the token with SSL_CERT_FILE set", "refusing to send the token with BUN_OPTIONS set"]);
+  // A bunfig.toml with logLevel "debug" in the working directory turns on fetch header logging.
+  const debugDir = mkdtempSync(join(tmpdir(), "cli-debug-"));
+  writeFileSync(join(debugDir, "bunfig.toml"), 'logLevel = "debug"\n');
+  const child = Bun.spawn([process.execPath, join(import.meta.dir, "cli.ts"), "echo"], {
+    cwd: debugDir, env: { PATH: process.env.PATH ?? "", ONVIF_GATEWAY_URL: url, ONVIF_GATEWAY_TOKEN: TOKEN }, stdout: "pipe", stderr: "pipe" });
+  const [debugCode, debugErr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+  rmSync(debugDir, { recursive: true });
+  expect(debugCode).toBe(0);
+  expect(debugErr).not.toContain(TOKEN);
+  const before = reached;
+  const hopped = await cli(["echo"], { ONVIF_GATEWAY_URL: url.replace("/mcp", "/hop"), ONVIF_GATEWAY_TOKEN: TOKEN });
+  expect([hopped.code, hopped.out, reached - before]).toEqual([2, "", 0]);
+  const lost = await cli(["vanish"]);
+  expect([lost.code, lost.out]).toEqual([2, ""]);
+  expect(lost.err).toEndWith("; the call may have run: check get_receipts before retrying\n");
+}, 30_000);
