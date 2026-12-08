@@ -95,9 +95,21 @@ the failure to avoid.
 `get_snapshot` → `ptz_preset` (a named position) or `ptz_move` → `get_snapshot`.
 `ptz_move` takes pan and tilt in degrees, each within the agent's `maxStep`,
 and zoom in steps within `maxZoomStep`, which is 0 (no zoom) unless granted.
-`ptz_preset` is VAPIX-only. It tries to read back a "settled position", which
-may be empty; neither the recall acknowledgment nor that line proves the view.
-The after-frame is the check.
+`ptz_preset` takes the exact preset name. It tries to read back a "settled
+position", which may be empty; neither the recall acknowledgment nor that line
+proves the view. The after-frame is the check. On a camera set to
+`protocol: "onvif"` the server first reads the camera's preset list for the
+name, and the position line is in ONVIF generic units (−1 to 1), not degrees;
+`not settled:` in it means the last read did not show both axes idle: the
+camera reported moving or unknown, or the status could not be read.
+- `preset not sent: …`: the name is not in the camera's list, is listed more
+  than once, or the list could not be read. This call sent no recall. It is not
+  a denial. Names are exact (case, spaces, the kind of
+  dash); a preset set as the camera's home position may not be listed. Tell
+  the person and ask before trying another name.
+- `preset recall sent, but the camera's reply was not the expected
+  acknowledgement…`: the recall went out and the camera may have moved. Do not
+  send it again; take the after-frame.
 
 **Config drift (VAPIX)**
 1. `config_drift` first. If it says `no baseline`, ask the person whether the

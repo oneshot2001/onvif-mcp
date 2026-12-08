@@ -64,10 +64,13 @@ export interface WireEmitInput {
   readonly parameters: Readonly<Record<string, string | number | boolean>>;
   readonly startedAt: number; // unix seconds when the tool call began
   readonly observedAt: number; // clock reading after device metadata was read
-  // Exactly one of: a deferred send, or a policy refusal reason (denial —
-  // wire-emitted as authorization decision "deny", attempt not_dispatched).
+  // Exactly one of: a deferred send; a policy refusal reason (denial —
+  // wire-emitted as authorization decision "deny", attempt not_dispatched); or
+  // notSent, why a permitted action was not sent (decision "permit", attempt
+  // not_dispatched with this reason; nothing is journaled or dispatched).
   readonly send?: (t0: number, commandDigest: string) => Promise<WireSendResult>;
   readonly refusal?: string;
+  readonly notSent?: string;
 }
 
 const id16 = (label: string) => hash(new TextEncoder().encode(`onvif-mcp-id:${label}`)).slice(0, 16);
@@ -183,7 +186,7 @@ export class AarWireProducer {
   }
 
   private async emitOne(input: WireEmitInput): Promise<{ dir: string; bundlePath: string; evaluatedAt: number }> {
-    if ((input.send === undefined) === (input.refusal === undefined)) throw Error("emit() requires exactly one of send or refusal");
+    if ([input.send, input.refusal, input.notSent].filter((given) => given !== undefined).length !== 1) throw Error("emit() requires exactly one of send, refusal or notSent");
     const epochId = this.reserveEpoch();
     const epochOpenedAt = seconds();
     let previousTime = epochOpenedAt;
@@ -270,7 +273,7 @@ export class AarWireProducer {
             committedAt, monotonicNs: Number(process.hrtime.bigint()), anchorObservedAt: readTime() },
         };
       },
-      refusalReason: input.refusal,
+      refusalReason: input.refusal ?? input.notSent,
       // Real narrative: this process's clock, actual agent identity, and the
       // digest of the policy.json evaluation this server actually performed.
       narrative: {

@@ -53,15 +53,21 @@ function sorted(es: any[]) {
   for (let i = 1; i < es.length; i++) expect(Buffer.compare(key(es[i - 1]), key(es[i]))).toBeLessThan(0);
 }
 
-for (const mode of ["both", "neither"] as const) {
-  test(`AAR producer invariants: ${mode} send and refusal rejects without reserving an epoch`, async () => {
+const notSentReason = "preset not sent: no preset with that name";
+for (const [mode, change] of [
+  ["both send and refusal", { refusal: "policy denied" }],
+  ["neither send and refusal", { send: undefined }],
+  ["both send and notSent", { notSent: notSentReason }],
+  ["both refusal and notSent", { send: undefined, refusal: "policy denied", notSent: notSentReason }],
+] as const) {
+  test(`AAR producer invariants: ${mode} rejects without reserving an epoch`, async () => {
     const path = join(aar(), "producer-state.json");
     const previous = '{"next_epoch":7}\n';
     fs.writeFileSync(path, previous);
     let sends = 0;
     const request = input(async () => { sends++; throw Error("unexpected send"); });
-    const invalid = mode === "both" ? { ...request, refusal: "policy denied" } : { ...request, send: undefined };
-    await expect(producer.emit(invalid)).rejects.toThrow("emit() requires exactly one of send or refusal");
+    const invalid = { ...request, ...change };
+    await expect(producer.emit(invalid)).rejects.toThrow("emit() requires exactly one of send, refusal or notSent");
     expect(fs.readFileSync(path, "utf8")).toBe(previous);
     expect(sends).toBe(0);
     expect(fs.existsSync(journal())).toBe(false);
@@ -530,6 +536,19 @@ test("W2b invocation binding: omitted IDs remain independently random", async ()
   const ids = [first, second].map(result => toHex(receipts(result.dir)[0].freshness.invocation_id));
   for (const id of ids) expect(id).toMatch(/^[0-9a-f]{32}$/);
   expect(ids[0]).not.toBe(ids[1]);
+});
+
+test("AAR not sent: a permitted action that was not sent is signed as permit and not_dispatched with its reason, with no journal entry and no dispatch receipt", async () => {
+  const { send, ...permitted } = input();
+  const result = await producer.emit({ ...permitted, notSent: notSentReason });
+  const signed = receipts(result.dir);
+  const authorization = signed.filter(r => r.kind === "authorization");
+  expect(authorization).toHaveLength(1);
+  expect(authorization[0].body.decision.decision).toBe("permit");
+  expect(signed.find(r => r.kind === "action_attempt").body).toMatchObject({ disposition: "not_dispatched", refusal_reason: notSentReason });
+  expect(signed.find(r => r.kind === "dispatch")).toBeUndefined();
+  expect(fs.existsSync(journal())).toBe(false);
+  verify(result.dir);
 });
 
 test("AAR authorization: a policy denial is signed as decision deny and a permitted call as permit, both under the digest of the policy bytes the server evaluated", async () => {

@@ -13,7 +13,7 @@ Receipt bodies use AAR v0.2 vocabulary:
 | `enforcement_point` | principal-role `enforcement_point` (this server) |
 | `invocation_id` | groups one tool call's camera requests and receipts for the witness join; the same ID is the bundle's `invocation_id` for the two wire-emitted actions (`get_snapshot` and `ptz_preset`). Correlation, not proof of dispatch. `null` outside a tool invocation; absent in older receipts. |
 | `client_call` | the client's own id for the call, read from `_meta["claudecode/toolUseId"]` on the request and recorded as `{id, source}`. Example id: `toolu_01TzHJ22FCfCW2LGybXUimxs`. Client-supplied, not verified and not unique: a client can reuse an id or copy another client's, so one id can appear on receipts of different calls. A join key to the harness's record of the same call, not proof of who called. Never read by policy. `null` when the request carried no acceptable id (acceptable: 1 to 128 characters of `A-Z a-z 0-9 _ -`); absent in older receipts. |
-| `X-AAR-Action-Bearing` / `X-AAR-Command-Digest` | mark raw command-correlated HTTP exchanges for snapshot image fetches and preset recalls. Metadata, configuration reads, SOAP and preset readback carry no marks. Correlation, not proof of dispatch; see the curl Digest limitation below. |
+| `X-AAR-Action-Bearing` / `X-AAR-Command-Digest` | mark raw command-correlated HTTP exchanges for snapshot image fetches and preset recalls (VAPIX `gotoserverpresetname`, ONVIF `GotoPreset`). Metadata, configuration reads, preset readback and every other SOAP request, the ONVIF preset-list lookup included, carry no marks. Correlation, not proof of dispatch; see the curl Digest limitation below. |
 | `node_kind` | `observation` (snapshot/list) · `action_attempt` (ptz) · `authorization` (denials) |
 | `outcome_evidence` | outcome-evidence-level: `device_acknowledged` (VAPIX/ONVIF 200 on move, or the commanded device's own frame / params / events read back) · `unknown` · none for locally computed artifacts (plans, verify summaries, handoffs). `independently_sensed` is never emitted: it needs an observer outside the commanded device. JSONL receipts written before 2026-10-15 used `independently_sensed` for content-hashed read-backs; read those as `device_acknowledged`. |
 | `result_sha256` | digest binding of the produced artifact |
@@ -83,6 +83,10 @@ Honest scope boundary:
   `policy.json`) reflect the evaluation this server actually performed; and **policy
   denials are wire-emitted** as decision `deny` + `not_dispatched` attempts carrying the
   real refusal reason (denial bundles never contact the device — metadata `not-queried`).
+  An ONVIF preset recall whose name does not resolve to one preset in the camera's list is
+  wire-emitted as decision `permit` + a `not_dispatched` attempt carrying `preset not sent: …`:
+  policy allowed it, a read of the preset list was attempted, no recall was sent, nothing is
+  journaled and there is no dispatch receipt.
   `evidence.time` carries a genuine monotonic reading (`process.hrtime`) and a boot id
   derived from the real macOS boot time (`sysctl kern.boottime`).
   **Remaining placeholder residue** (upstream demo-layer constants): the legal block

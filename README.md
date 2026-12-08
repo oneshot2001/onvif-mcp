@@ -115,7 +115,7 @@ All tools persist receipts; some also save artifacts, replace baselines, or chan
 | `get_snapshot` | Capture a JPEG, return path + SHA-256 | + camera granted |
 | `clock_check` | Read the camera clock offset against this host (host sync not checked) and device-reported NTP status. Axis documents `getDateTimeInfo` as Viewer and `getNTPInfo` as Administrator, so under a viewer account NTP shows unavailable (no elevated retry). | + camera granted |
 | `ptz_move` | Relative pan/tilt/zoom in degrees | + camera granted, camera is PTZ, step within `maxStep` |
-| `ptz_preset` | Recall a named PTZ preset (VAPIX); emits an AAR wire bundle | + camera granted, camera is PTZ, ptz grant |
+| `ptz_preset` | Recall a named PTZ preset (VAPIX by name; ONVIF by the token the camera lists for that exact name); emits an AAR wire bundle | + camera granted, camera is PTZ, ptz grant |
 | `commission_plan` | Diff parameters and named AOA scenarios; list applicable presets; optional `tracks` replay; no writes | + camera granted, config groups granted, all params allowed, AOA grant for scenario specs |
 | `commission_apply` | Dry-run unless `approve:true`; optional `tracks` replay shown on the form and bound to the approval; apply, read back, observe AOA events, roll back parameters on failure, emit signed handoff; optional `notes` (string, max 2000 characters) | + plan checks, config remediation grant for approved writes, `config.aoa` for scenarios, `ptz` grant when an approved spec has presets on a PTZ camera |
 | `commission_verify` | Check parameter, stored preset position, and AOA scenario conformance; emit a signed handoff; optional `notes` (string, max 2000 characters) | + camera granted, config groups granted, all params allowed, AOA grant for scenarios |
@@ -170,6 +170,24 @@ user works for ONVIF over HTTP digest; older 12.x firmware requires a separate
 ONVIF account provisioned in the web UI. ONVIF `RelativeMove` uses the generic
 translation space — pan converts as degrees/360 (measured exact on hardware);
 tilt/zoom mapping is linear-approximate.
+
+ONVIF preset recall reads the camera's preset list (`GetPresets`) for the exact
+name, sends `GotoPreset` with that preset's token, and reads `GetStatus` back.
+The read-back position is in ONVIF generic units (−1 to 1), not degrees. A
+name that is not listed, is listed more than once, or a list that cannot be
+read sends no recall: the reply is `preset not sent: …`, signed as permitted and
+not sent, not as a denial. Replies are read only in the form AXIS sends them
+(`GetPresets` and `GetStatus` read from an AXIS Q6325-LE on AXIS OS 12.11.147;
+the `GotoPreset` acknowledgement is taken from the ONVIF PTZ WSDL and not yet
+confirmed on hardware). Each reply must open with exactly the text that camera
+sends (the XML declaration and the envelope with its namespace declarations).
+On a model or firmware whose preset-list reply opens differently the result is
+`preset not sent: preset list unreadable` and no recall goes out, until
+`OPENING` in `onvif-ptz.ts` is replaced from a fresh capture. If only a later
+reply opens differently, the recall has already gone out: its own reply reads
+as not recognised, a status reply as `not settled: status unreadable`. On that
+camera the preset set as the home position was
+not in the `GetPresets` list, so it could not be recalled by name over ONVIF.
 
 ## Status
 

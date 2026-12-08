@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { AarWireProducer, verifyBundleDir, type WireEmitInput } from "./receipts-aar/producer";
 import { checkAarJournal } from "./receipts-aar/journal";
 import { sendPreset, sendSnapshot } from "./receipts-aar/actions";
+import { getPresetsBody, getStatusBody, gotoPresetBody, gotoPresetReply, presetToken, ptzStatus } from "./onvif-ptz";
 import { handoffHeads, hardDenied, registerCommission, verifyHandoffs } from "./commission";
 import { snapshotContent } from "./snapshot-content";
 import { parseParams } from "./vapix-params";
@@ -423,17 +424,26 @@ async function configParams(tool: string, camera: string, groups: string[]): Pro
 }
 
 // ONVIF SOAP call. AXIS serves every ONVIF service at /onvif/services (per GetServices).
-async function soap(tool: string, camera: string, body: string): Promise<{ ok: boolean; body: string }> {
+// soapExchange is one request and its reply. ok: curl exited 0, so a reply without an HTTP
+// error status arrived (curl runs with --fail).
+// commandDigest marks the one action-bearing request (GotoPreset). It is passed in, not
+// read from the dispatch scope: GetSnapshotUri runs inside the snapshot's scope and stays unmarked.
+async function soapExchange(tool: string, camera: string, body: string, commandDigest?: string): Promise<{ ok: boolean; body: string }> {
   const cam = camOf(camera);
   const account = accountFor(tool, cam);
   if (passwords[account.credKey] === undefined) return { ok: false, body: "credential tier withheld by the vault" };
   const { args, stdin } = curlRequest({ ...cam, user: account.user }, passwords[account.credKey]!, "/onvif/services", {
-    invocationId: currentInvocationId(), unixSocket: process.env.GATEWAY_WITNESS_SOCKET,
+    invocationId: currentInvocationId(), commandDigest, unixSocket: process.env.GATEWAY_WITNESS_SOCKET,
     soapBody: `<?xml version="1.0"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body>${body}</s:Body></s:Envelope>`,
   });
   const p = Bun.spawnSync(args, { stdin: Buffer.from(stdin) });
-  const out = p.stdout.toString();
-  return { ok: p.exitCode === 0 && !out.includes("s:Fault") && !out.includes("SOAP-ENV:Fault"), body: out };
+  return { ok: p.exitCode === 0, body: p.stdout.toString() };
+}
+
+// An exchange whose reply does not name a Fault.
+async function soap(tool: string, camera: string, body: string): Promise<{ ok: boolean; body: string }> {
+  const reply = await soapExchange(tool, camera, body);
+  return { ok: reply.ok && !reply.body.includes("s:Fault") && !reply.body.includes("SOAP-ENV:Fault"), body: reply.body };
 }
 
 // Transport dispatch: same tool contract (degrees, jpeg) over either protocol.
@@ -484,11 +494,14 @@ async function deviceMeta(tool: string, camera: string): Promise<{ manufacturer:
 // AAR wire emission for the two pinned-ontology actions — successes AND policy
 // denials (decision "deny", attempt not_dispatched, real refusal reason).
 // Failures surface in the tool response and the existing JSONL chain.
-// Denials never contact the device (metadata not-queried).
+// Denials never contact the device (metadata not-queried). notSent is a
+// permitted action that was not sent (decision "permit", attempt
+// not_dispatched with the reason); the camera was already read, so its
+// metadata is queried.
 const aarProducer = new AarWireProducer(ROOT, AGENT, policyBytes);
 async function emitAar(tool: string, camera: string, actionName: "camera.stream.view" | "camera.ptz.preset",
   parameters: Record<string, string | number | boolean>, startedAt: number,
-  outcome: { send: NonNullable<WireEmitInput["send"]> } | { refusal: string }): Promise<string> {
+  outcome: { send: NonNullable<WireEmitInput["send"]> } | { refusal: string } | { notSent: string }): Promise<string> {
   try {
     const invocationId = Buffer.from(claimInvocationForAar(), "hex");
     const cam = cameras[camera];
@@ -568,7 +581,7 @@ server.tool("get_snapshot", "Capture a JPEG snapshot from a camera; returns the 
   return { content: snapshotContent(jpeg, file, h, aar) };
 });
 
-server.tool("ptz_preset", "Send a PTZ camera to a named preset (VAPIX cameras only)",
+server.tool("ptz_preset", "Send a PTZ camera to a named preset",
   { camera: cameraId, preset: presetName.describe("exact preset name; required, there is no default") }, TOOL_HINTS.ptz_preset, async ({ camera, preset }) => {
   const startedAt = Math.floor(Date.now() / 1000);
   const deny = allowed("ptz_preset", camera);
@@ -576,7 +589,7 @@ server.tool("ptz_preset", "Send a PTZ camera to a named preset (VAPIX cameras on
   const ptz = policy[AGENT]?.ptz;
   const bound = !deny && (!cam?.ptz ? `camera '${camera}' is not PTZ` :
     !ptzGranted(ptz) ? "agent has no ptz grant" :
-    cam.protocol !== "vapix" ? "preset recall implemented for vapix protocol only" : null);
+    !["vapix", "onvif"].includes(cam.protocol) ? "preset recall implemented for vapix and onvif protocols only" : null);
   const reason = deny ?? bound ?? rateDenied("actuation");
   if (reason) {
     receipt("ptz_preset", { camera, preset }, "deny", reason);
@@ -586,11 +599,34 @@ server.tool("ptz_preset", "Send a PTZ camera to a named preset (VAPIX cameras on
   let result: Awaited<ReturnType<typeof sendPreset>> | undefined;
   let sent = false;
   const parameters = { preset };
+  // ONVIF recalls a preset by token, so the camera's preset list is read for the name first.
+  // Nothing has been sent at that point: a name that does not resolve to one token is
+  // recorded as permitted and not sent, and no recall request is made.
+  const profile = cam!.profile ?? "profile_1_jpeg";
+  // soapExchange, not soap: the PTZ readers check the whole reply themselves. A preset may be
+  // named "…:Fault", and a Fault that answers the recall is an answer.
+  const found = cam!.protocol === "onvif" ? presetToken(await soapExchange("ptz_preset", camera, getPresetsBody(profile)), preset) : null;
+  if (found && "error" in found) {
+    const detail = `preset not sent: ${found.error}`;
+    receipt("ptz_preset", { camera, preset }, "allow", detail);
+    const aar = await emitAar("ptz_preset", camera, "camera.ptz.preset", parameters, startedAt, { notSent: detail });
+    return { content: [{ type: "text", text: detail + aar }] };
+  }
+  let unrecognised = false; // ONVIF: the recall went out and a reply arrived that was not the expected acknowledgement
   const aar = await emitAar("ptz_preset", camera, "camera.ptz.preset", parameters, startedAt, { send: async (t0, commandDigest) => {
     sent = true;
-    result = await sendPreset(t0,
-      () => runAsDispatch(commandDigest, () => vapix("ptz_preset", camera, `/axis-cgi/com/ptz.cgi?gotoserverpresetname=${encodeURIComponent(preset)}`)),
-      () => vapix("ptz_preset", camera, "/axis-cgi/com/ptz.cgi?query=position"));
+    result = found
+      ? await sendPreset(t0,
+        async () => {
+          const sentReply = await soapExchange("ptz_preset", camera, gotoPresetBody(profile, found.token), commandDigest);
+          const reply = gotoPresetReply(sentReply);
+          unrecognised = sentReply.ok && !reply.ok;
+          return reply;
+        },
+        async () => ptzStatus(await soapExchange("ptz_preset", camera, getStatusBody(profile))))
+      : await sendPreset(t0,
+        () => runAsDispatch(commandDigest, () => vapix("ptz_preset", camera, `/axis-cgi/com/ptz.cgi?gotoserverpresetname=${encodeURIComponent(preset)}`)),
+        () => vapix("ptz_preset", camera, "/axis-cgi/com/ptz.cgi?query=position"));
     return result;
   } });
   if (!sent) {
@@ -598,8 +634,9 @@ server.tool("ptz_preset", "Send a PTZ camera to a named preset (VAPIX cameras on
     return { content: [{ type: "text", text: "preset not dispatched" + aar }] };
   }
   const ok = result?.ok ?? false;
-  receipt("ptz_preset", { camera, preset }, "allow", ok ? "preset recalled (vapix)" : "transport error", undefined, ok ? "device_acknowledged" : "unknown");
-  return { content: [{ type: "text", text: (ok ? formatPresetRecall(camera, preset, result!.pos) : "preset recall failed") + aar }] };
+  receipt("ptz_preset", { camera, preset }, "allow", ok ? `preset recalled (${cam!.protocol})` : unrecognised ? "recall sent, reply not recognised" : "transport error", undefined, ok ? "device_acknowledged" : "unknown");
+  return { content: [{ type: "text", text: (ok ? formatPresetRecall(camera, preset, result!.pos)
+    : unrecognised ? "preset recall sent, but the camera's reply was not the expected acknowledgement: where the camera points is unknown" : "preset recall failed") + aar }] };
 });
 
 server.tool("ptz_move", "Relative PTZ move (degrees pan/tilt, zoom steps), bounded by policy",

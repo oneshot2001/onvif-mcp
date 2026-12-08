@@ -22,6 +22,10 @@ function confirmingClient(name: string, elicit: Elicit | null, asked: string[]) 
 const servers: Array<{ dir: string; client: Client }> = [];
 const password = "standin-password";
 
+// ONVIF PTZ replies in the form an AXIS camera sends them (see onvif-ptz.ts): no line end after the envelope.
+const soapDeclaration = '<?xml version="1.0" encoding="UTF-8"?>';
+const soapReply = (body: string) => `<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://www.w3.org/2003/05/soap-envelope" xmlns:SOAP-ENC="http://www.w3.org/2003/05/soap-encoding" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:c14n="http://www.w3.org/2001/10/xml-exc-c14n#" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd" xmlns:wsa5="http://www.w3.org/2005/08/addressing" xmlns:tt="http://www.onvif.org/ver10/schema" xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:ter="http://www.onvif.org/ver10/error"><SOAP-ENV:Body>${body}</SOAP-ENV:Body></SOAP-ENV:Envelope>`;
+
 function writeCurl(bin: string, logs: string, curlExit: number) {
   for (const name of ["hits", "argv", "stdin"]) writeFileSync(join(logs, name), "");
   writeFileSync(join(bin, "curl"), `#!/bin/sh
@@ -29,9 +33,11 @@ logs='${logs.replace(/'/g, "'\\''")}'
 printf '%s\\n' "$@" >> "$logs/argv"
 url=''
 out=''
+data=''
 previous=''
 for arg do
   if [ "$previous" = '-o' ]; then out="$arg"; fi
+  if [ "$previous" = '--data-raw' ]; then data="$arg"; fi
   case "$arg" in http*) printf '%s\\n' "$arg" >> "$logs/hits"; url="$arg" ;; esac
   previous="$arg"
 done
@@ -47,7 +53,12 @@ fi
 case "$url" in
   */axis-cgi/jpg/image.cgi) if [ ${curlExit} -eq 0 ]; then printf '\\377\\330stand-in-frame\\377\\331' > "$out"; fi ;;
   */axis-cgi/param.cgi*) printf '%s\\n' 'root.Brand.ProdShortName=AXIS STANDIN' 'root.Properties.PTZ.PTZ=no' ;;
-  */onvif/services) printf '%s\\n' '<tds:GetDeviceInformationResponse><tds:Manufacturer>Standin</tds:Manufacturer><tds:Model>E2E-1</tds:Model><tds:FirmwareVersion>0.0.0</tds:FirmwareVersion></tds:GetDeviceInformationResponse>' ;;
+  */onvif/services) case "$data" in
+    *'<tptz:GetPresets '*) printf '%s\\n%s' '${soapDeclaration}' '${soapReply('<tptz:GetPresetsResponse><tptz:Preset token="4"><tt:Name>Gate – North</tt:Name></tptz:Preset><tptz:Preset token="5"><tt:Name>Doors:Fault</tt:Name></tptz:Preset></tptz:GetPresetsResponse>')}' ;;
+    *'<tptz:GotoPreset '*) printf '%s\\n%s' '${soapDeclaration}' '${soapReply("<tptz:GotoPresetResponse></tptz:GotoPresetResponse>")}' ;;
+    *'<tptz:GetStatus '*) printf '%s\\n%s' '${soapDeclaration}' '${soapReply('<tptz:GetStatusResponse><tptz:PTZStatus><tt:Position><tt:PanTilt space="http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace" y="0.5" x="0.25"></tt:PanTilt><tt:Zoom space="http://www.onvif.org/ver10/tptz/ZoomSpaces/PositionGenericSpace" x="0"></tt:Zoom></tt:Position><tt:MoveStatus><tt:PanTilt>IDLE</tt:PanTilt><tt:Zoom>IDLE</tt:Zoom></tt:MoveStatus><tt:UtcTime>2026-12-07T05:04:18Z</tt:UtcTime></tptz:PTZStatus></tptz:GetStatusResponse>')}' ;;
+    *) printf '%s\\n' '<tds:GetDeviceInformationResponse><tds:Manufacturer>Standin</tds:Manufacturer><tds:Model>E2E-1</tds:Model><tds:FirmwareVersion>0.0.0</tds:FirmwareVersion></tds:GetDeviceInformationResponse>' ;;
+  esac ;;
   */axis-cgi/time.cgi) printf '{"apiVersion":"1.0","method":"getDateTimeInfo","data":{"dateTime":"%s"}}\\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" ;;
   */axis-cgi/ntp.cgi) ;;
 esac
@@ -192,6 +203,46 @@ test("server e2e: ptz_preset without a preset name is rejected before any policy
   expect(result.isError).toBe(true);
   expect(server.hits()).toBe("");
   expect(existsSync(join(server.root, "receipts", "chain.jsonl")) ? server.chain() : []).toEqual([]);
+}, 60_000);
+
+test("server e2e: ptz_preset on an ONVIF camera resolves the name to its token, marks only the recall, reads the position back, and sends nothing for a name the camera does not list", async () => {
+  const server = await startServer("presetter", 0, { dome: { protocol: "onvif" } });
+  const recalled = await server.call("ptz_preset", { camera: "dome", preset: "Gate – North" });
+  expect(recalled.split("\n").slice(0, 2)).toEqual(["dome → preset 'Gate – North'", 'settled position: "onvif-generic x=0.25 y=0.5 zoom=0 move=IDLE/IDLE"']);
+  expect(recalled.split("\n")[2]).toStartWith("aar-bundle: ");
+  // One curl run per "-q"; the SOAP operation is the first element of the body the server sent.
+  const requests = () => server.argv().split("\n-q\n").map((run) => ({
+    operation: /<s:Body><(?:tptz|tds):(\w+)/.exec(run)?.[1],
+    token: /<tptz:PresetToken>([^<]*)</.exec(run)?.[1],
+    marks: run.split("\n").filter((line) => /^X-AAR-(Action-Bearing|Command-Digest):/.test(line)).map((line) => line.replace(/[0-9a-f]{64}$/, "<digest>")),
+  }));
+  const recall = [
+    { operation: "GetPresets", token: undefined, marks: [] },
+    { operation: "GetDeviceInformation", token: undefined, marks: [] },
+    { operation: "GotoPreset", token: "4", marks: ["X-AAR-Action-Bearing: 1", "X-AAR-Command-Digest: <digest>"] },
+    { operation: "GetStatus", token: undefined, marks: [] },
+    { operation: "GetStatus", token: undefined, marks: [] },
+  ];
+  expect(requests()).toEqual(recall);
+
+  const missing = await server.call("ptz_preset", { camera: "dome", preset: "Gate - North" });
+  expect(missing).toStartWith("preset not sent: no preset with that name\naar-bundle: ");
+  expect(requests()).toEqual([...recall,
+    { operation: "GetPresets", token: undefined, marks: [] },
+    { operation: "GetDeviceInformation", token: undefined, marks: [] },
+  ]);
+  expect(server.chain().map((r) => [r.action.tool, r.action.params.preset, r.decision, r.detail, r.outcome_evidence])).toEqual([
+    ["ptz_preset", "Gate – North", "allow", "preset recalled (onvif)", "device_acknowledged"],
+    ["ptz_preset", "Gate - North", "allow", "preset not sent: no preset with that name", null],
+  ]);
+  expect(server.hits().trim().split("\n").every((url) => url === "http://dome.invalid/onvif/services")).toBe(true);
+
+  // A list read that fails sends no recall, even though this stand-in still prints the list before it exits 7.
+  const failing = await startServer("presetter", 7, { dome: { protocol: "onvif" } });
+  expect(await failing.call("ptz_preset", { camera: "dome", preset: "Gate – North" })).toStartWith("preset not sent: preset list unreadable\n");
+  expect(failing.argv()).toContain("<tptz:GetPresets ");
+  expect(failing.argv()).not.toContain("<tptz:GotoPreset ");
+  expect(failing.chain().map((r) => [r.decision, r.detail])).toEqual([["allow", "preset not sent: preset list unreadable"]]);
 }, 60_000);
 
 test("server e2e: a curl exit other than 0 fails the camera read even when a reply body arrived, and the password reaches curl on stdin only", async () => {

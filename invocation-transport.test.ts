@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { accountFor } from "./account-for";
 import { curlRequest } from "./curl-args";
 import { parseSnapshotUri, snapshotPath } from "./device-info";
+import { gotoPresetBody } from "./onvif-ptz";
 import { parseParams } from "./vapix-params";
 import { currentCommandDigest, currentInvocationId, runAsDispatch, runWithInvocation } from "./invocation";
 import { AppendOnlyWitnessLog } from "aar-kat-harness/demo/witness/log";
@@ -528,7 +529,7 @@ for (const protocol of ["onvif", "vapix"]) {
 }
 
 test("W2a dispatch wiring: actual transports mark only VAPIX in dispatch scope", async () => {
-  const digest = "b2".repeat(32);
+  const digest = Array.from({ length: 32 }, (_, i) => (0x40 + i).toString(16)).join(""); // every byte differs
   const password = "stand-in-dispatch-password";
   const calls: Array<{ args: string[]; stdin: string }> = [];
   const dependencies = {
@@ -536,8 +537,8 @@ test("W2a dispatch wiring: actual transports mark only VAPIX in dispatch scope",
     camOf: () => ({ base: "https://camera.invalid", user: "test", credKey: "test" }),
     passwords: { test: password },
   };
-  const { vapix, vapixPost, soap, configParams } = new Function(
-    ...Object.keys(dependencies), code + "\nreturn { vapix, vapixPost, soap, configParams };",
+  const { vapix, vapixPost, soap, soapExchange, configParams } = new Function(
+    ...Object.keys(dependencies), code + "\nreturn { vapix, vapixPost, soap, soapExchange, configParams };",
   )(...Object.values(dependencies));
   const spawn = spyOn(Bun, "spawnSync").mockImplementation(((args: string[], opts: { stdin: Buffer }) => {
     calls.push({ args: [...args], stdin: opts.stdin.toString() });
@@ -551,6 +552,8 @@ test("W2a dispatch wiring: actual transports mark only VAPIX in dispatch scope",
           for (const [request, marked] of [
             [() => vapix("ptz_preset", "cam", "/recall"), scoped],
             [() => soap("get_snapshot", "cam", "<GetSnapshotUri/>"), false],
+            // A SOAP exchange never reads the scope: it is marked only when handed the digest (GotoPreset).
+            [() => soapExchange("ptz_preset", "cam", gotoPresetBody("profile_1_jpeg", "4"), digest), true],
             [() => vapixPost("clock_check", "cam", "/json", { method: "read" }), false],
             // configParams inherits scope through vapix; it has no suppression rule.
             [() => configParams("config_baseline", "cam", ["Brand"]), scoped],
@@ -569,7 +572,14 @@ test("W2a dispatch wiring: actual transports mark only VAPIX in dispatch scope",
         expect(currentCommandDigest()).toBeUndefined();
       }
     });
-    expect(calls).toHaveLength(12);
+    // An exchange is ok when curl exits 0; soap also refuses a reply that names a Fault.
+    for (const [exitCode, stdout, exchanged, ok] of [[0, "<SOAP-ENV:Fault/>", true, false], [0, "<s:Fault/>", true, false], [22, "", false, false], [7, "<ok/>", false, false], [0, "<ok/>", true, true]] as const) {
+      for (const [call, expected] of [[soapExchange, exchanged], [soap, ok]] as const) {
+        spawn.mockImplementationOnce((() => ({ exitCode, stdout: Buffer.from(stdout), stderr: Buffer.alloc(0) })) as unknown as typeof Bun.spawnSync);
+        expect(await runWithInvocation(() => call("ptz_preset", "cam", "<x/>"))).toEqual({ ok: expected, body: stdout });
+      }
+    }
+    expect(calls).toHaveLength(15);
   } finally {
     spawn.mockRestore();
   }

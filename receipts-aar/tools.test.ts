@@ -9,6 +9,7 @@ import { AarWireProducer, commandDigestHex, verifyBundleDir } from "./producer";
 import { sendPreset, sendSnapshot } from "./actions";
 import { cameraId, presetName } from "../schemas";
 import { formatPresetRecall } from "../ptz-output";
+import { getPresetsBody, getStatusBody, gotoPresetBody, gotoPresetReply, presetToken, ptzStatus } from "../onvif-ptz";
 import { snapshotContent } from "../snapshot-content";
 import { curlRequest } from "../curl-args";
 import { z } from "zod";
@@ -39,11 +40,21 @@ function freshPolicy(): Policy {
     cameras: ["cam"], ptz: { maxStep: 30 },
   } };
 }
+type SoapReply = { ok: boolean; body: string };
 type HarnessOptions = {
   policy?: Policy;
   rateDenied?: (key: "snapshot" | "actuation") => string | null;
-  camera?: { ptz: boolean; protocol: string };
+  camera?: { ptz: boolean; protocol: string; profile?: string };
+  // Stand-in ONVIF replies; status replies are served in order, then the idle one.
+  onvif?: { presets?: SoapReply; goto?: SoapReply; status?: SoapReply[] };
 };
+const soapEnvelope = (body: string) => `<?xml version="1.0" encoding="UTF-8"?>\n<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://www.w3.org/2003/05/soap-envelope" xmlns:SOAP-ENC="http://www.w3.org/2003/05/soap-encoding" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:c14n="http://www.w3.org/2001/10/xml-exc-c14n#" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd" xmlns:wsa5="http://www.w3.org/2005/08/addressing" xmlns:tt="http://www.onvif.org/ver10/schema" xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:ter="http://www.onvif.org/ver10/error"><SOAP-ENV:Body>${body}</SOAP-ENV:Body></SOAP-ENV:Envelope>`;
+const presetList = (...entries: Array<[token: string, name: string]>): SoapReply => ({ ok: true, body: soapEnvelope(
+  `<tptz:GetPresetsResponse>${entries.map(([token, name]) => `<tptz:Preset token="${token}"><tt:Name>${name}</tt:Name></tptz:Preset>`).join("")}</tptz:GetPresetsResponse>`) });
+const ptzStatusReply = (x: string, panTilt = "IDLE"): SoapReply => ({ ok: true, body: soapEnvelope(
+  `<tptz:GetStatusResponse><tptz:PTZStatus><tt:Position><tt:PanTilt space="http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace" y="0.5" x="${x}"></tt:PanTilt>`
+  + `<tt:Zoom space="http://www.onvif.org/ver10/tptz/ZoomSpaces/PositionGenericSpace" x="0"></tt:Zoom></tt:Position><tt:MoveStatus><tt:PanTilt>${panTilt}</tt:PanTilt><tt:Zoom>IDLE</tt:Zoom></tt:MoveStatus>`
+  + "<tt:UtcTime>2026-12-07T05:04:18Z</tt:UtcTime></tptz:PTZStatus></tptz:GetStatusResponse>") });
 let root: string, now: number;
 const home = process.env.HOME;
 const spies: Array<{ mockRestore(): void }> = [];
@@ -67,6 +78,8 @@ function harness(mode: string, password = "fake-password", options: HarnessOptio
   const paths: string[] = [];
   const toolCalls: Array<{ call: string; tool: string }> = [];
   const dispatchScopes: Array<{ call: string; digest: string | undefined }> = [];
+  const soapCalls: Array<{ call: string; body: string; digest: string | undefined; scope: string | undefined }> = [];
+  let statusReads = 0;
   const recordCall = (call: string, tool: string) => {
     calls.push(call);
     toolCalls.push({ call, tool });
@@ -114,6 +127,7 @@ function harness(mode: string, password = "fake-password", options: HarnessOptio
     TOOL_HINTS,
     ptzGranted,
     AarWireProducer, commandDigestHex, runAsDispatch, sendPreset, sendSnapshot, createHash, join, cameraId, presetName, formatPresetRecall, snapshotContent,
+    getPresetsBody, getStatusBody, gotoPresetBody, gotoPresetReply, presetToken, ptzStatus,
     claimInvocationForAar, currentClientCall, currentInvocationId, appendLocked, outcomeEvidence, edSign, LOG: log, PRIV: privateKey,
     signer: { sign: (_kind: string, body: unknown) => edSign(null, Buffer.from(createHash("sha256").update(JSON.stringify(body)).digest("hex")), privateKey).toString("base64") },
     ROOT: root, AGENT: "test-agent", policyBytes: Buffer.from("policy"),
@@ -146,6 +160,18 @@ function harness(mode: string, password = "fake-password", options: HarnessOptio
       fs.writeFileSync(path, Buffer.from([255, 216, 255, 217]));
       return true;
     },
+    soapExchange: async (tool: string, _camera: string, body: string, digest?: string) => {
+      const call = body.startsWith("<tptz:GetPresets ") ? "lookup" : body.startsWith("<tptz:GotoPreset ") ? "goto" : "status";
+      calls.push(call);
+      toolCalls.push({ call, tool });
+      soapCalls.push({ call, body, digest, scope: currentCommandDigest() });
+      // The name lookup runs before the attempt is journaled; the recall and its readback after.
+      if (call === "lookup") expect(journalRecords().some(r => r.invocation_id === currentInvocationId())).toBe(false);
+      else assertCommitted();
+      if (call === "lookup") return options.onvif?.presets ?? presetList(["7", "Gate – North"], ["8", "Dock"]);
+      if (call === "goto") return options.onvif?.goto ?? { ok: true, body: soapEnvelope("<tptz:GotoPresetResponse></tptz:GotoPresetResponse>") };
+      return options.onvif?.status?.[statusReads++] ?? ptzStatusReply("0.25");
+    },
     vapix: async (tool: string, _camera: string, path: string) => {
       paths.push(path);
       credentialChannel(path);
@@ -160,7 +186,7 @@ function harness(mode: string, password = "fake-password", options: HarnessOptio
     },
   };
   const emitAar = new Function(...Object.keys(dependencies), code + "\nreturn emitAar;")(...Object.values(dependencies));
-  return { handlers, rawHandlers, calls, paths, toolCalls, dispatchScopes, emitAar, lines, signedReceipts, assertCommitted,
+  return { handlers, rawHandlers, calls, paths, toolCalls, dispatchScopes, soapCalls, emitAar, lines, signedReceipts, assertCommitted,
     publicKey: publicKey.export({ type: "spki", format: "pem" }).toString(),
     get chain(): any[][] { return signedReceipts().map(r => [r.action.tool, r.action.params, r.decision, r.detail]); },
   };
@@ -440,7 +466,7 @@ test("PTZ gate wiring: ptz_move denies a fixed VAPIX camera before dispatch", as
 
 for (const [name, camera, reason] of [
   ["fixed VAPIX camera", { ptz: false, protocol: "vapix" }, "camera 'cam' is not PTZ"],
-  ["PTZ ONVIF camera", { ptz: true, protocol: "onvif" }, "preset recall implemented for vapix protocol only"],
+  ["PTZ camera with a protocol that is neither vapix nor onvif", { ptz: true, protocol: "rtsp" }, "preset recall implemented for vapix and onvif protocols only"],
 ] as const) {
   test(`PTZ gate wiring: ptz_preset denies a ${name} before dispatch`, async () => {
     const h = harness("ok", undefined, { camera });
@@ -471,6 +497,134 @@ test("PTZ gate wiring: ptz_preset dispatches to a PTZ VAPIX camera", async () =>
   expect(h.chain).toEqual([["ptz_preset", params, "allow", "preset recalled (vapix)"]]);
   expect(bundle(output).find(r => r.kind === "dispatch")).toBeDefined();
 });
+
+const onvifCamera = { ptz: true, protocol: "onvif" };
+const onvifParams = { camera: "cam", preset: "Gate – North" };
+const onvifDigest = commandDigestHex({ actionName: "camera.ptz.preset", camera: "cam", cameraPtz: true, protocol: "onvif", parameters: { preset: "Gate – North" } });
+
+test("ONVIF preset recall: looks the name up, sends its token marked with the command digest, and reads the position back", async () => {
+  const rates: string[] = [];
+  const h = harness("ok", undefined, { camera: onvifCamera, rateDenied: key => { rates.push(key); return null; } });
+  const output = await h.handlers.ptz_preset!(onvifParams);
+  expect(h.calls).toEqual(["lookup", "metadata", "goto", "status", "status"]);
+  expect(h.toolCalls.every(c => c.tool === "ptz_preset")).toBe(true);
+  expect(rates).toEqual(["actuation"]);
+  expect(outputText(output).split("\n").slice(0, 2)).toEqual(["cam → preset 'Gate – North'", 'settled position: "onvif-generic x=0.25 y=0.5 zoom=0 move=IDLE/IDLE"']);
+  expect(h.chain).toEqual([["ptz_preset", onvifParams, "allow", "preset recalled (onvif)"]]);
+  expect(h.signedReceipts()[0].outcome_evidence).toBe("device_acknowledged");
+  const receipts = bundle(output);
+  expect(toHex(receipts.find(r => r.kind === "action_attempt").body.command.command_digest)).toBe(onvifDigest);
+  expect(receipts.find(r => r.kind === "dispatch")).toBeDefined();
+  expect(receipts.find(r => r.kind === "outcome_observation").evidence.outcome.level).toBe("device_acknowledged");
+  // Only the recall carries the digest, and it is handed over, not read from a dispatch scope.
+  expect(h.soapCalls.map(c => [c.call, c.digest, c.scope])).toEqual([
+    ["lookup", undefined, undefined], ["goto", onvifDigest, undefined], ["status", undefined, undefined], ["status", undefined, undefined],
+  ]);
+  expect(h.soapCalls.map(c => c.body)).toEqual([
+    getPresetsBody("profile_1_jpeg"), gotoPresetBody("profile_1_jpeg", "7"), getStatusBody("profile_1_jpeg"), getStatusBody("profile_1_jpeg"),
+  ]);
+});
+
+test("ONVIF preset recall: every request names the camera's configured profile", async () => {
+  const h = harness("ok", undefined, { camera: { ...onvifCamera, profile: "ptz&main" } });
+  await h.handlers.ptz_preset!(onvifParams);
+  expect(h.soapCalls.map(c => c.body)).toEqual([
+    getPresetsBody("ptz&main"), gotoPresetBody("ptz&main", "7"), getStatusBody("ptz&main"), getStatusBody("ptz&main"),
+  ]);
+  for (const { body } of h.soapCalls) expect(body).toContain("<tptz:ProfileToken>ptz&amp;main</tptz:ProfileToken>");
+});
+
+for (const [label, presets, error] of [
+  ["a name the camera does not list", presetList(["7", "Gate - North"], ["8", "Dock"]), "no preset with that name"],
+  ["a name the camera lists twice", presetList(["7", "Gate – North"], ["8", "Gate – North"]), "more than one preset with that name"],
+  ["a preset list that cannot be read", { ok: true, body: "<html>login</html>" }, "preset list unreadable"],
+  ["a preset list request that fails", { ok: false, body: "" }, "preset list unreadable"],
+] as const) {
+  test(`ONVIF preset recall: ${label} sends no recall and is signed as permitted and not sent`, async () => {
+    const h = harness("ok", undefined, { camera: onvifCamera, onvif: { presets } });
+    const output = await h.handlers.ptz_preset!(onvifParams);
+    const detail = `preset not sent: ${error}`;
+    expect(outputText(output).split("\n")[0]).toBe(detail);
+    expect(outputText(output)).not.toContain("DENIED:");
+    expect(h.calls).toEqual(["lookup", "metadata"]);
+    expect(h.chain).toEqual([["ptz_preset", onvifParams, "allow", detail]]);
+    expect(h.signedReceipts()[0].outcome_evidence).toBeNull();
+    const receipts = bundle(output);
+    expect(receipts.find(r => r.kind === "authorization").body.decision.decision).toBe("permit");
+    expect(receipts.find(r => r.kind === "action_attempt").body).toMatchObject({ disposition: "not_dispatched", refusal_reason: detail });
+    expect(toHex(receipts.find(r => r.kind === "action_attempt").body.command.command_digest)).toBe(onvifDigest);
+    expect(receipts.find(r => r.kind === "dispatch")).toBeUndefined();
+    expect(journalRecords()).toEqual([]);
+  });
+}
+
+test("ONVIF preset recall: a recall request that fails is a failed recall and no position is read", async () => {
+  const h = harness("ok", undefined, { camera: onvifCamera, onvif: { goto: { ok: false, body: "" } } });
+  const output = await h.handlers.ptz_preset!(onvifParams);
+  expect(outputText(output).split("\n")[0]).toBe("preset recall failed");
+  expect(h.calls).toEqual(["lookup", "metadata", "goto"]);
+  expect(h.chain).toEqual([["ptz_preset", onvifParams, "allow", "transport error"]]);
+  expect(h.signedReceipts()[0].outcome_evidence).toBe("unknown");
+  expect(bundle(output).find(r => r.kind === "outcome_observation").evidence.outcome.level).toBe("unknown");
+});
+
+for (const [label, body] of [
+  ["a response that is not empty", soapEnvelope("<tptz:GotoPresetResponse>queued</tptz:GotoPresetResponse>")],
+  ["another operation's response", soapEnvelope("<tptz:RelativeMoveResponse></tptz:RelativeMoveResponse>")],
+  ["a page that is not SOAP", "<html>ok</html>"],
+  ["a SOAP Fault sent without an HTTP error status", soapEnvelope("<SOAP-ENV:Fault><SOAP-ENV:Code><SOAP-ENV:Value>SOAP-ENV:Receiver</SOAP-ENV:Value></SOAP-ENV:Code></SOAP-ENV:Fault>")],
+] as const) {
+  test(`ONVIF preset recall: ${label} to a recall that went out is reported as sent with the result unknown`, async () => {
+    const h = harness("ok", undefined, { camera: onvifCamera, onvif: { goto: { ok: true, body } } });
+    const output = await h.handlers.ptz_preset!(onvifParams);
+    expect(outputText(output).split("\n")[0]).toBe("preset recall sent, but the camera's reply was not the expected acknowledgement: where the camera points is unknown");
+    expect(h.calls).toEqual(["lookup", "metadata", "goto"]);
+    expect(h.chain).toEqual([["ptz_preset", onvifParams, "allow", "recall sent, reply not recognised"]]);
+    expect(h.signedReceipts()[0].outcome_evidence).toBe("unknown");
+    const receipts = bundle(output);
+    expect(receipts.find(r => r.kind === "dispatch")).toBeDefined();
+    expect(receipts.find(r => r.kind === "outcome_observation").evidence.outcome.level).toBe("unknown");
+  });
+}
+
+test("ONVIF preset recall: keeps reading while the camera reports moving and settles on two equal idle reads", async () => {
+  const status = [ptzStatusReply("0.1", "MOVING"), ptzStatusReply("0.1", "MOVING"), ptzStatusReply("0.2", "MOVING"), ptzStatusReply("0.3"), ptzStatusReply("0.3")];
+  const h = harness("ok", undefined, { camera: onvifCamera, onvif: { status } });
+  const output = await h.handlers.ptz_preset!(onvifParams);
+  expect(h.calls).toEqual(["lookup", "metadata", "goto", "status", "status", "status", "status", "status"]);
+  expect(outputText(output).split("\n")[1]).toBe('settled position: "onvif-generic x=0.3 y=0.5 zoom=0 move=IDLE/IDLE"');
+  expect(bundle(output).find(r => r.kind === "outcome_observation").evidence.outcome.level).toBe("device_acknowledged");
+});
+
+for (const [label, reply, line] of [
+  ["never reports idle", ptzStatusReply("0.1", "MOVING"), 'settled position: "not settled: onvif-generic x=0.1 y=0.5 zoom=0 move=MOVING/IDLE"'],
+  ["sends a status that cannot be read", { ok: true, body: "<html>busy</html>" }, 'settled position: "not settled: status unreadable"'],
+  ["answers every status read with an error", { ok: false, body: "" }, 'settled position: "not settled: status unreadable"'],
+] as const) {
+  test(`ONVIF preset recall: a camera that ${label} is read eight times and never called settled`, async () => {
+    const h = harness("ok", undefined, { camera: onvifCamera, onvif: { status: Array.from({ length: 8 }, () => reply) } });
+    const output = await h.handlers.ptz_preset!(onvifParams);
+    expect(h.calls).toEqual(["lookup", "metadata", "goto", ...Array.from({ length: 8 }, () => "status")]);
+    expect(outputText(output).split("\n")[1]).toBe(line);
+    expect(h.chain).toEqual([["ptz_preset", onvifParams, "allow", "preset recalled (onvif)"]]);
+    expect(bundle(output).find(r => r.kind === "outcome_observation").evidence.outcome.level).toBe("unknown");
+  });
+}
+
+const refusedBeforeRead: Array<[label: string, mode: string, options: HarnessOptions, reason: string]> = [
+  ["a policy denial", "deny", {}, "agent has no grant"],
+  ["a missing ptz grant", "ok", { policy: { [agent]: { tools: ["ptz_preset"], cameras: ["cam"] } } }, "agent has no ptz grant"],
+  ["an exhausted actuation rate", "ok", { rateDenied: () => "actuation rate exhausted" }, "actuation rate exhausted"],
+];
+for (const [label, mode, options, reason] of refusedBeforeRead) {
+  test(`ONVIF preset recall: ${label} is refused before the camera is read`, async () => {
+    const h = harness(mode, undefined, { ...options, camera: onvifCamera });
+    const output = await h.handlers.ptz_preset!(onvifParams);
+    denial(h, output, "ptz_preset", onvifParams, reason);
+    expect(h.calls).toEqual([]);
+    expect(bundle(output).find(r => r.kind === "action_attempt").body.disposition).toBe("not_dispatched");
+  });
+}
 
 test("tool gate wiring: ptz_move enforces maxStep before dispatch", async () => {
   const h = gateHarness();
