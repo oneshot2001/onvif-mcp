@@ -74,7 +74,7 @@ async function startServer() {
     }]),
   )));
   writeFileSync(join(root, "policy.json"), JSON.stringify({ agents: {
-    viewer: { tools: ["get_receipts", "list_cameras", "ptz_move"], cameras: ["lobby", "dome"], ptz: { maxStep: 30, maxZoomStep: 5 } },
+    viewer: { tools: ["get_receipts", "list_cameras", "ptz_move"], cameras: ["lobby", "dome"], ptz: { maxStep: 30, maxZoomStep: 5 }, rate: { actuationPerMin: 1000 } },
   } }));
   writeFileSync(join(home, ".claude", "bin", "cred"), "#!/bin/sh\nprintf '%s\\n' 'standin-password'\n", { mode: 0o755 });
   const hits = join(dir, "hits");

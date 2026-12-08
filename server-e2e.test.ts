@@ -102,14 +102,14 @@ async function startServer(agent: string | undefined, curlExit = 7, cameraOverri
   )));
   writeFileSync(join(root, "policy.json"), JSON.stringify({ agents: {
     "claude-main": { tools: ["get_receipts"], cameras: ["lobby"] },
-    viewer: { tools: ["get_receipts", "ptz_move"], cameras: ["lobby", "dome"], ptz: { maxStep: 30, maxZoomStep: 5 } },
+    viewer: { tools: ["get_receipts", "ptz_move"], cameras: ["lobby", "dome"], ptz: { maxStep: 30, maxZoomStep: 5 }, rate: { actuationPerMin: 1000 } },
     ops: { tools: ["list_cameras", "clock_check"], cameras: ["lobby", "hall"] },
     snapper: { tools: ["get_snapshot"], cameras: ["lobby"] },
     commissioner: { tools: ["commission_verify"], cameras: ["lobby"], config: { groups: ["Image"] } },
-    applier: { tools: ["commission_apply"], cameras: ["lobby"], config: { groups: ["Image"], remediate: true } },
-    configurer: { tools: ["config_baseline", "config_drift", "config_remediate", "commission_plan", "commission_apply", "commission_verify"], cameras: ["lobby"], config: { groups: ["Image"], remediate: true } },
+    applier: { tools: ["commission_apply"], cameras: ["lobby"], config: { groups: ["Image"], remediate: true }, rate: { actuationPerMin: 1000 } },
+    configurer: { tools: ["config_baseline", "config_drift", "config_remediate", "commission_plan", "commission_apply", "commission_verify"], cameras: ["lobby"], config: { groups: ["Image"], remediate: true }, rate: { actuationPerMin: 1000 } },
     budgeted: { tools: ["commission_apply", "commission_verify", "get_snapshot", "ptz_move"], cameras: ["lobby", "dome"], config: { groups: ["Image"], remediate: true }, ptz: { maxStep: 30, maxZoomStep: 5 }, rate: { actuationPerMin: 1, snapshotPerMin: 1 } },
-    presetter: { tools: ["ptz_preset"], cameras: ["dome"], ptz: { maxStep: 30, maxZoomStep: 5 } },
+    presetter: { tools: ["ptz_preset"], cameras: ["dome"], ptz: { maxStep: 30, maxZoomStep: 5 }, rate: { actuationPerMin: 1000 } },
   } }, null, 2) + "\n");
   writeFileSync(join(home, ".claude", "bin", "cred"), `#!/bin/sh\nprintf '%s\\n' '${password}'\n`, { mode: 0o755 });
   const hits = join(dir, "hits");

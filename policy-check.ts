@@ -47,6 +47,21 @@ export function unknownPolicyCamera(policy: Policy, cameras: Record<string, unkn
   return null;
 }
 
+// The tools that can move a camera or write to it; each draws on the actuation rate.
+export const ACTUATION_TOOLS: readonly string[] = ["ptz_move", "ptz_preset", "config_remediate", "commission_apply"];
+
+// A missing actuationPerMin would mean no limit at call time, so an agent that
+// can actuate must name one. Checked once at startup, after the policy shape.
+export function unratedActuation(policy: Policy): string | null {
+  for (const [agent, grants] of Object.entries(policy)) {
+    const tool = grants.tools.find((name) => ACTUATION_TOOLS.includes(name));
+    if (tool !== undefined && grants.rate?.actuationPerMin === undefined) {
+      return `policy agent '${agent}' is granted actuation tool '${tool}' without rate.actuationPerMin`;
+    }
+  }
+  return null;
+}
+
 export function baselineDenied(config: { agent: string; rebaseline?: boolean }, exists: boolean): string | null {
   if (exists && config.rebaseline !== true) return `baseline exists; agent '${config.agent}' has no rebaseline grant`;
   return null;
@@ -54,6 +69,7 @@ export function baselineDenied(config: { agent: string; rebaseline?: boolean }, 
 
 export function ptzBound(ptz: { maxStep: number; maxZoomStep?: number } | undefined, pan: number, tilt: number, zoom: number): string | null {
   if (!ptz) return "agent has no ptz grant";
+  if (!Number.isFinite(pan) || !Number.isFinite(tilt) || !Number.isFinite(zoom)) return "pan, tilt and zoom must be finite numbers";
   if (typeof ptz.maxStep !== "number" || !Number.isFinite(ptz.maxStep) || Math.abs(pan) > ptz.maxStep || Math.abs(tilt) > ptz.maxStep) return `step exceeds policy maxStep ${ptz.maxStep}°`;
   const maxZoomStep = ptz.maxZoomStep === undefined ? 0 : ptz.maxZoomStep;
   if (typeof maxZoomStep !== "number" || !Number.isFinite(maxZoomStep) || Math.abs(zoom) > maxZoomStep) return `zoom step exceeds policy maxZoomStep ${maxZoomStep}`;

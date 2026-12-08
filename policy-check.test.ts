@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { allowed, baselineDenied, configDenied, ptzBound, policyShapeProblem, unknownAgentKey, unsafeAgentId, unsafeCameraId, type Policy } from "./policy-check";
+import { ACTUATION_TOOLS, allowed, baselineDenied, configDenied, ptzBound, policyShapeProblem, unknownAgentKey, unratedActuation, unsafeAgentId, unsafeCameraId, type Policy } from "./policy-check";
 
 test("agent ids that would leave the AAR key directory or read as an inherited policy entry stop startup; plain ids pass", () => {
   for (const agent of ["claude-main", "codex-main", "untrusted-demo", "unknown", "night.loop_2", "A", "9lives", "_staging"]) {
@@ -108,6 +108,37 @@ describe("PTZ bounds", () => {
 
   test("denies without a PTZ grant", () => {
     expect(ptzBound(undefined, 0, 0, 0)).toBe("agent has no ptz grant");
+  });
+
+  test.each([NaN, Infinity, -Infinity])("denies %p on any axis by itself, not only after the tool schema", (bad) => {
+    for (const [pan, tilt, zoom] of [[bad, 0, 0], [0, bad, 0], [0, 0, bad]]) {
+      expect(ptzBound(ptz, pan!, tilt!, zoom!)).toBe("pan, tilt and zoom must be finite numbers");
+    }
+  });
+});
+
+describe("actuation rate required (ruling 2026-12-07)", () => {
+  test.each([...ACTUATION_TOOLS])("an agent granted %s without rate.actuationPerMin is refused", (tool) => {
+    expect(unratedActuation({ operator: { tools: ["list_cameras", tool], cameras: [] } }))
+      .toBe(`policy agent 'operator' is granted actuation tool '${tool}' without rate.actuationPerMin`);
+    expect(unratedActuation({ operator: { tools: [tool], cameras: [], rate: { snapshotPerMin: 30 } } }))
+      .toBe(`policy agent 'operator' is granted actuation tool '${tool}' without rate.actuationPerMin`);
+    expect(unratedActuation({ operator: { tools: [tool], cameras: [], rate: { actuationPerMin: 6 } } })).toBeNull();
+    expect(unratedActuation({ operator: { tools: [tool], cameras: [], rate: { actuationPerMin: 0 } } })).toBeNull();
+  });
+
+  test("agents without actuation tools need no rate, and the first unrated agent is named", () => {
+    expect(unratedActuation({ viewer: { tools: ["get_snapshot", "list_cameras", "config_drift", "commission_plan", "commission_verify"], cameras: [] } })).toBeNull();
+    expect(unratedActuation({})).toBeNull();
+    expect(unratedActuation({
+      viewer: { tools: ["get_snapshot"], cameras: [] },
+      mover: { tools: ["ptz_move", "ptz_preset"], cameras: [] },
+      writer: { tools: ["config_remediate"], cameras: [] },
+    })).toBe("policy agent 'mover' is granted actuation tool 'ptz_move' without rate.actuationPerMin");
+  });
+
+  test("the repository policy passes", () => {
+    expect(unratedActuation(JSON.parse(readFileSync(join(import.meta.dir, "policy.json"), "utf8")).agents)).toBeNull();
   });
 });
 

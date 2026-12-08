@@ -78,7 +78,8 @@ Grant agents authority in `policy.json` (anything not granted is denied):
     "claude-main": {
       "tools": ["list_cameras", "get_snapshot", "ptz_move", "get_receipts"],
       "cameras": ["lobby", "gate"],
-      "ptz": { "maxStep": 30 }
+      "ptz": { "maxStep": 30 },
+      "rate": { "actuationPerMin": 6 }
     }
   }
 }
@@ -86,7 +87,7 @@ Grant agents authority in `policy.json` (anything not granted is denied):
 
 Camera ids must start with a letter and use only letters, digits, `.`, `_` or `-`, and no two may differ only in letter case; startup stops with a one-line diagnostic otherwise. (`list_cameras` prints `id=<id> | <device info>`, and gateway mode uses the id as a URL host.)
 
-The `policy.json` file is checked once at startup, and a wrong-typed value in any agent's grant stops the server with one line naming the agent and the field. Required keys are checked too, so a `ptz` grant without `maxStep`, a `config` grant without `groups`, or `null` in place of a grant stops the server even when that grant is never used, and a gateway restarted with such a file stays down until the file is corrected.
+The `policy.json` file is checked once at startup, and a wrong-typed value in any agent's grant stops the server with one line naming the agent and the field. Required keys are checked too, so a `ptz` grant without `maxStep`, a `config` grant without `groups`, or `null` in place of a grant stops the server even when that grant is never used, and a gateway restarted with such a file stays down until the file is corrected. An agent granted `ptz_move`, `ptz_preset`, `config_remediate` or `commission_apply` must also name `rate.actuationPerMin`, or the server does not start (a missing actuation rate would otherwise mean no limit). A missing `snapshotPerMin` still means no snapshot limit.
 
 Register with an MCP client (Claude Code shown):
 
@@ -115,7 +116,7 @@ All tools persist receipts; some also save artifacts, replace baselines, or chan
 | `get_snapshot` | Capture a JPEG, return path + SHA-256 | + camera granted |
 | `clock_check` | Read the camera clock offset against this host (host sync not checked) and device-reported NTP status. Axis documents `getDateTimeInfo` as Viewer and `getNTPInfo` as Administrator, so under a viewer account NTP shows unavailable (no elevated retry). | + camera granted |
 | `ptz_move` | Relative pan/tilt/zoom in degrees | + camera granted, camera is PTZ, step within `maxStep` |
-| `ptz_preset` | Recall a named PTZ preset (VAPIX by name; ONVIF by the token the camera lists for that exact name); emits an AAR wire bundle | + camera granted, camera is PTZ, ptz grant |
+| `ptz_preset` | Recall a named PTZ preset (VAPIX by name; ONVIF by the token the camera lists for that exact name); emits an AAR wire bundle | + camera granted, camera is PTZ, ptz grant. No step bound: a preset is a position a person stored, so `maxStep` does not apply |
 | `commission_plan` | Diff parameters and named AOA scenarios; list applicable presets; optional `tracks` replay; no writes | + camera granted, config groups granted, all params allowed, AOA grant for scenario specs |
 | `commission_apply` | Dry-run unless `approve:true`; optional `tracks` replay shown on the form and bound to the approval; apply, read back, observe AOA events, roll back parameters on failure, emit signed handoff; optional `notes` (string, max 2000 characters) | + plan checks, config remediation grant for approved writes, `config.aoa` for scenarios, `ptz` grant when an approved spec has presets on a PTZ camera |
 | `commission_verify` | Check parameter, stored preset position, and AOA scenario conformance; emit a signed handoff; optional `notes` (string, max 2000 characters) | + camera granted, config groups granted, all params allowed, AOA grant for scenarios |

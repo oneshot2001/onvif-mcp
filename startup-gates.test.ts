@@ -463,6 +463,24 @@ test("vault failure wiring: malformed replies print fixed text", () => {
   }
 });
 
+function runPolicyRateGate(policy: unknown) {
+  return runGate(`
+    ${importHelper("unratedActuation", "policy-check.ts")}
+    const policy = ${JSON.stringify(policy)};
+  `, slice("const policyRateProblem = unratedActuation(policy);", "const policyCameraProblem = unknownPolicyCamera(policy, cameras);"));
+}
+
+test("policy rate wiring: an agent granted an actuation tool without actuationPerMin exits 1 naming the agent and tool; a rated policy continues", () => {
+  expectRejected(runPolicyRateGate({
+    viewer: { tools: ["get_snapshot"], cameras: [] },
+    mover: { tools: ["ptz_preset"], cameras: [], rate: { snapshotPerMin: 30 } },
+  }), "policy agent 'mover' is granted actuation tool 'ptz_preset' without rate.actuationPerMin");
+  expectContinued(runPolicyRateGate({
+    viewer: { tools: ["get_snapshot"], cameras: [] },
+    mover: { tools: ["ptz_preset"], cameras: [], rate: { actuationPerMin: 6 } },
+  }));
+});
+
 function runPolicyCameraGate(policy: unknown, cameras: Record<string, unknown>) {
   return runGate(`
     ${importHelper("unknownPolicyCamera", "policy-check.ts")}

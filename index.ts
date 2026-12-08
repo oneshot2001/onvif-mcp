@@ -35,7 +35,7 @@ import { makeLimiter } from "./rate-limit";
 import { SERVER_INSTRUCTIONS } from "./server-instructions";
 import { makeConfirm } from "./confirm";
 import { lockCamera } from "./camera-lock";
-import { allowed as policyAllowed, baselineDenied, configDenied as policyConfigDenied, ptzBound, ptzGranted, policyShapeProblem, unknownAgentKey, unknownPolicyCamera, unsafeAgentId, unsafeCameraId, type Policy } from "./policy-check";
+import { allowed as policyAllowed, baselineDenied, configDenied as policyConfigDenied, ptzBound, ptzGranted, policyShapeProblem, unknownAgentKey, unknownPolicyCamera, unratedActuation, unsafeAgentId, unsafeCameraId, type Policy } from "./policy-check";
 
 const ROOT = import.meta.dir;
 const KEYDIR = join(ROOT, ".keys");
@@ -158,6 +158,11 @@ if (policyKeyProblem !== null) {
   process.exit(1);
 }
 const limiter = makeLimiter(Date.now);
+const policyRateProblem = unratedActuation(policy);
+if (policyRateProblem !== null) {
+  console.error(policyRateProblem);
+  process.exit(1);
+}
 const policyCameraProblem = unknownPolicyCamera(policy, cameras);
 if (policyCameraProblem !== null) {
   console.error(policyCameraProblem);
