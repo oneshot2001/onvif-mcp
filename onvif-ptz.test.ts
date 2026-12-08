@@ -304,3 +304,27 @@ test("ONVIF requests: the profile and the token are sent as text, never as marku
   expect(getStatusBody("a<b>&c")).toBe('<tptz:GetStatus xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"><tptz:ProfileToken>a&lt;b&gt;&amp;c</tptz:ProfileToken></tptz:GetStatus>');
   expect(gotoPresetBody("p</tptz:ProfileToken>", "1<2")).toBe('<tptz:GotoPreset xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"><tptz:ProfileToken>p&lt;/tptz:ProfileToken&gt;</tptz:ProfileToken><tptz:PresetToken>1&lt;2</tptz:PresetToken></tptz:GotoPreset>');
 });
+
+test("ONVIF readers second pass: control characters, surrogates and an uppercase X in references, a misspelled response end tag, loose attribute and token forms and loose numbers or times are unreadable, and a name with an astral character or a tab reference is read", () => {
+  const yard = (name: string) => ok(presets(preset("1", "Yard"), preset("2", name)));
+  const stale = { ok: false, body: "not settled: status unreadable" };
+  expect(presetToken(yard(`Gate${String.fromCharCode(0x1f)}North`), "Yard")).toEqual(unreadable);
+  expect(["Dock&#31;", "Dock&#xDFFF;", "Dock&#X41;"].map((name) => presetToken(yard(name), "Yard"))).toEqual([unreadable, unreadable, unreadable]);
+  expect([
+    presetToken(ok(presets(preset("1", "Yard"), preset("2", `Gate ${String.fromCodePoint(0x1f3a5)}`))), `Gate ${String.fromCodePoint(0x1f3a5)}`),
+    presetToken(ok(presets(preset("1", "Yard"), preset("3", "Gate&#9;North"))), `Gate${String.fromCharCode(9)}North`),
+  ]).toEqual([{ token: "2" }, { token: "3" }]);
+  expect(presetToken(ok(envelope(`<tptz:GetPresetsResponse>${preset("1", "Dock")}</tptz:GetPresetsResponsX>`)), "Dock")).toEqual(unreadable);
+  expect([
+    presetToken(ok(presets(preset("1", "Dock", position.replace(`<tt:PanTilt ${PAN_TILT}`, `<tt:PanTilt  ${PAN_TILT}`)))), "Dock"),
+    presetToken(ok(presets(preset("1", "Dock", position.replace(' x="-0.4"', ' x="-0.4" a="&amp;"')))), "Dock"),
+    presetToken(ok(presets(preset("a:b", "Dock"))), "Dock"),
+  ]).toEqual([unreadable, unreadable, unreadable]);
+  expect([
+    ptzStatus(ok(status(`${PAN_TILT} y="0" x="1."`, `${ZOOM} x="0"`))),
+    ptzStatus(ok(status(`${PAN_TILT} y="0" x="+0.5"`, `${ZOOM} x="0"`))),
+    ptzStatus(ok(status(`${PAN_TILT} y="0" x="0"`, `${ZOOM} x="0"`, undefined, "2026-12-07T05:04:18"))),
+    ptzStatus(ok(status(`${PAN_TILT} y="0" x="0"`, `${ZOOM} x="0"`, "<tt:PanTilt>IDLE</tt:PanTilt><tt:Zoom></tt:Zoom>"))),
+  ]).toEqual([stale, stale, stale, stale]);
+  expect(ptzStatus(ok(status(`${PAN_TILT} y="0" x="1E+00"`, `${ZOOM} x="0"`)))).toEqual({ ok: true, body: "onvif-generic x=1E+00 y=0 zoom=0 move=IDLE/IDLE" });
+}, 30000);

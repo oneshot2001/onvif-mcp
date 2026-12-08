@@ -4025,3 +4025,27 @@ test("commission reply trim: a position, status, limits or stored-preset reply f
     parseMoving("moving=no\r\n\n\n"),
   ]).toEqual([position, position, null, null, null, null, []]);
 }, 30000);
+
+test("commission C-7 confirmation wait: a non-scenario AOA setting added at the camera while the person is confirming is denied with nothing written", async () => {
+  const spec = ["spec: camspec/0.1", "name: aoa", "scenarios:", "  - name: lab-motion", "    type: motion", "    objects: [human]", "    area: [[-0.9,-0.9],[0.9,-0.9],[0.9,0.9],[-0.9,0.9]]", "observe: { seconds: 0 }", ""].join("\n");
+  const reason = "the camera or spec changed while waiting for confirmation; nothing written, dry-run again";
+  const control = harness();
+  Object.assign(control.aoa(), { metadataOverlay: { enabled: true } });
+  writeFileSync(join(control.root, "specs", "aoa.yaml"), spec);
+  const applied = await control.handlers.commission_apply!({ camera: "cam", spec: "aoa", approve: true });
+  expect([JSON.parse(applied.content[0]!.text).passed, control.writes]).toEqual([true, ["AOA:setConfiguration"]]);
+  let edited: unknown;
+  const h: ReturnType<typeof harness> = harness({ confirm: async () => {
+    Object.assign(h.aoa(), { metadataOverlay: { enabled: true } });
+    edited = structuredClone(h.aoa());
+    return null;
+  } });
+  writeFileSync(join(h.root, "specs", "aoa.yaml"), spec);
+  const vapix = spyOn(h.deps, "vapix");
+  const result = await h.handlers.commission_apply!({ camera: "cam", spec: "aoa", approve: true });
+  expect(result.content[0]!.text).toBe(`DENIED: ${reason}`);
+  const metadataRead = "/axis-cgi/param.cgi?action=list&group=Brand.ProdShortName,Brand.ProdFullName,Brand.ProdNbr,Properties.Firmware.Version,Properties.System.SerialNumber";
+  expect([h.writes, vapix.mock.calls.map((call) => call[2]).filter((path) => path !== metadataRead), readdirSync(h.root).sort()]).toEqual([[], [], ["specs"]]);
+  expect(h.aoa()).toEqual(edited as ReturnType<typeof h.aoa>);
+  expect(h.receipts.at(-1)).toMatchObject({ tool: "commission_apply", decision: "deny", detail: reason });
+}, 30000);
