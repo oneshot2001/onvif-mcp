@@ -14,8 +14,9 @@
 // Anything else is unreadable. A reply that passes is trusted, as on VAPIX.
 // Firmware or another model that opens its replies differently is unreadable
 // until OPENING is replaced from a fresh capture.
-// The GotoPreset reply form is from the ONVIF PTZ WSDL; it has not been
-// captured from hardware yet.
+// The GotoPreset reply form is from the ONVIF PTZ WSDL. One live recall on the
+// Q6325-LE (AXIS OS 12.11.147, 2026-12-07) was acknowledged in that form; the
+// reply text was not captured.
 
 // ok: a reply arrived without an HTTP error status. The readers decide the rest.
 type Reply = { ok: boolean; body: string };

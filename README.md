@@ -178,8 +178,9 @@ name that is not listed, is listed more than once, or a list that cannot be
 read sends no recall: the reply is `preset not sent: …`, signed as permitted and
 not sent, not as a denial. Replies are read only in the form AXIS sends them
 (`GetPresets` and `GetStatus` read from an AXIS Q6325-LE on AXIS OS 12.11.147;
-the `GotoPreset` acknowledgement is taken from the ONVIF PTZ WSDL and not yet
-confirmed on hardware). Each reply must open with exactly the text that camera
+the `GotoPreset` acknowledgement form is taken from the ONVIF PTZ WSDL and was
+confirmed by one live recall on that camera on 2026-12-07). Each reply must
+open with exactly the text that camera
 sends (the XML declaration and the envelope with its namespace declarations).
 On a model or firmware whose preset-list reply opens differently the result is
 `preset not sent: preset list unreadable` and no recall goes out, until
