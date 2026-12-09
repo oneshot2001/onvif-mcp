@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,11 +20,13 @@ server.tool("unflagged", "an allowed reply that did not carry out the action", a
 const route = createSessionRouter(server, {
   token: { agent: "cli", sha256: createHash("sha256").update(TOKEN).digest("hex"), expires: "2099-01-01T00:00:00Z" }, log: () => {},
 });
-let listener: ReturnType<typeof Bun.serve>;
 let url = "";
 let reached = 0; // requests that got past the redirect stand-in
 // A call to "vanish" is lost in transit: the gateway answers 502 instead of the reply.
-beforeAll(() => {
+// The night builder's sandbox refuses a loopback bind; there the listener tests skip. The morning gate sets
+// ONVIF_TEST_REQUIRE_LOOPBACK=1, so a failed bind there fails the file instead of skipping.
+let listener: ReturnType<typeof Bun.serve> | undefined;
+try {
   listener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async (request) => {
     if (new URL(request.url).pathname === "/hop") return new Response(null, { status: 307, headers: { location: url } });
     reached++;
@@ -32,8 +34,11 @@ beforeAll(() => {
     return route(request);
   } });
   url = `http://127.0.0.1:${listener.port}/mcp`;
-});
-afterAll(() => listener.stop(true));
+} catch (error) {
+  if (process.env.ONVIF_TEST_REQUIRE_LOOPBACK === "1") throw error;
+}
+const canListen = listener !== undefined;
+afterAll(() => listener?.stop(true));
 
 async function cli(args: string[], env: Record<string, string> = { ONVIF_GATEWAY_URL: url, ONVIF_GATEWAY_TOKEN: TOKEN }, shell?: string, stdin?: string) {
   const cmd = shell === undefined ? [process.execPath, "cli.ts", ...args] : ["/bin/sh", "-c", shell];
@@ -42,7 +47,7 @@ async function cli(args: string[], env: Record<string, string> = { ONVIF_GATEWAY
   return { code, out, err };
 }
 
-test("cli: lists tools, sends typed arguments, and exits 0 on a reply without isError", async () => {
+test.skipIf(!canListen)("cli: lists tools, sends typed arguments, and exits 0 on a reply without isError", async () => {
   const listed = await cli([]);
   expect(listed.code).toBe(0);
   expect(listed.out).toBe("echo\treturns its arguments as JSON\nrefuse\ta policy denial\nbreak\ta failure that is not a denial\nflagfalse\tan explicit isError: false\nunflagged\tan allowed reply that did not carry out the action\n");
@@ -54,14 +59,14 @@ test("cli: lists tools, sends typed arguments, and exits 0 on a reply without is
   expect(await cli(["unflagged"])).toEqual({ code: 0, out: "move failed: Error: PTZ unavailable\n", err: "" });
 }, 30_000);
 
-test("cli: exits 1 on any reply with isError, denial or not, and a denial stops a shell chain", async () => {
+test.skipIf(!canListen)("cli: exits 1 on any reply with isError, denial or not, and a denial stops a shell chain", async () => {
   expect(await cli(["refuse", "--x", "1"])).toEqual({ code: 1, out: "DENIED: camera 'gate' not allowlisted for agent 'cli'\n", err: "" });
   expect(await cli(["break"])).toEqual({ code: 1, out: "baseline unreadable\n", err: "" });
   const chained = await cli([], { ONVIF_GATEWAY_URL: url, ONVIF_GATEWAY_TOKEN: TOKEN }, `"${process.execPath}" cli.ts refuse && echo next`);
   expect([chained.code, chained.out]).toEqual([1, "DENIED: camera 'gate' not allowlisted for agent 'cli'\n"]);
 }, 30_000);
 
-test("cli: exits 2 with nothing on stdout for bad usage, bad JSON, a missing setting or a refused token", async () => {
+test.skipIf(!canListen)("cli: exits 2 with nothing on stdout for bad usage, bad JSON, a missing setting or a refused token", async () => {
   for (const args of [["echo", "--a"], ["echo", "a"], ["echo", "--=1"], ["echo", "--a", "--x=5"], ["echo", "{not json"], ["echo", "[1]"]]) {
     const run = await cli(args);
     expect([args, run.code, run.out]).toEqual([args, 2, ""]);
@@ -76,7 +81,7 @@ test("cli: exits 2 with nothing on stdout for bad usage, bad JSON, a missing set
   expect(refused.err).toContain("invalid token");
 }, 30_000);
 
-test("cli: the token never reaches stderr, goes only over https or loopback http with certificate checks on, and a lost reply warns against a blind retry", async () => {
+test.skipIf(!canListen)("cli: the token never reaches stderr, goes only over https or loopback http with certificate checks on, and a lost reply warns against a blind retry", async () => {
   const secret = "sentinel-secret-7f3a";
   const lines: string[] = [];
   for (const env of [
