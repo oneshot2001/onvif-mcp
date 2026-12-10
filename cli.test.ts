@@ -125,3 +125,27 @@ test.skipIf(!canListen)("cli: the token never reaches stderr, goes only over htt
   expect([lost.code, lost.out]).toEqual([2, ""]);
   expect(lost.err).toEndWith("; the call may have run: check get_receipts before retrying\n");
 }, 30_000);
+
+test("cli: each setting on the refusal list stops the run with its own message before the token is sent", async () => {
+  const settings = [
+    ["HTTP_PROXY", "http://127.0.0.1:9"],
+    ["HTTPS_PROXY", "http://127.0.0.1:9"],
+    ["ALL_PROXY", "http://127.0.0.1:9"],
+    ["http_proxy", "http://127.0.0.1:9"],
+    ["https_proxy", "http://127.0.0.1:9"],
+    ["all_proxy", "http://127.0.0.1:9"],
+    ["BUN_CONFIG_VERBOSE_FETCH", "curl"],
+    ["SSL_CERT_FILE", "/dev/null"],
+    ["SSL_CERT_DIR", "/dev/null"],
+    ["NODE_USE_SYSTEM_CA", "1"],
+    ["BUN_OPTIONS", "--use-system-ca"],
+  ] as const;
+  const shell = `"${process.execPath}" -e 'globalThis.fetch = async () => { console.log("test observed fetch"); process.exit(97); }; await import("./cli.ts");' cli.ts echo`;
+  const rows = await Promise.all(settings.map(async ([name, value]) => {
+    const { code, out, err } = await cli([], {
+      ONVIF_GATEWAY_URL: "http://127.0.0.1:9/mcp", ONVIF_GATEWAY_TOKEN: "stand-in-token", [name]: value,
+    }, shell);
+    return [name, code, out, err];
+  }));
+  expect(rows).toEqual(settings.map(([name]) => [name, 2, "", `refusing to send the token with ${name} set\n`]));
+}, 30000);
