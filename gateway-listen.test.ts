@@ -160,3 +160,37 @@ describe("session router", () => {
     expect(calls).toEqual(["late"]);
   });
 });
+
+test("session router default timer: with no schedule given, each initialize arms one unreferenced expiry timer and cancels the one it replaces", async () => {
+  const { server } = serverWithEcho();
+  const delay = 987654;
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const armed: ReturnType<typeof setTimeout>[] = [];
+  const cleared: ReturnType<typeof setTimeout>[] = [];
+  const statuses: number[] = [];
+  const refs: (boolean | undefined)[] = [];
+  globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+    const timer = originalSetTimeout(...args);
+    if (args[1] === delay) armed.push(timer);
+    return timer;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((timer: Parameters<typeof clearTimeout>[0]) => {
+    const recorded = armed.find((entry) => entry === timer);
+    if (recorded !== undefined) cleared.push(recorded);
+    originalClearTimeout(timer);
+  }) as typeof clearTimeout;
+  try {
+    const handle = createSessionRouter(server, { token: { ...TOKEN, expires: new Date(NOW + delay).toISOString() }, now: () => NOW, log: () => {} });
+    for (let i = 0; i < 5; i++) {
+      const response = await handle(mcpRequest(initialize));
+      statuses.push(response.status);
+      refs.push(armed.at(-1)?.hasRef());
+    }
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+    for (const timer of armed) originalClearTimeout(timer);
+  }
+  expect([statuses, armed.length, cleared.map((timer) => armed.indexOf(timer)), refs]).toEqual([[200, 200, 200, 200, 200], 5, [0, 1, 2, 3], [false, false, false, false, false]]);
+}, 30000);
