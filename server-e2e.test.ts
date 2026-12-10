@@ -52,10 +52,12 @@ else
 fi
 case "$url" in
   */axis-cgi/jpg/image.cgi) if [ ${curlExit} -eq 0 ]; then printf '\\377\\330stand-in-frame\\377\\331' > "$out"; fi ;;
+  */axis-cgi/com/ptz.cgi\\?query=position) printf '%s\\r\\n' 'pan=12.50' 'tilt=-3.00' 'zoom=1' 'focus=5000' ;;
   */axis-cgi/param.cgi*) printf '%s\\n' 'root.Brand.ProdShortName=AXIS STANDIN' 'root.Properties.PTZ.PTZ=no' ;;
   */onvif/services) case "$data" in
     *'<tptz:GetPresets '*) printf '%s\\n%s' '${soapDeclaration}' '${soapReply('<tptz:GetPresetsResponse><tptz:Preset token="4"><tt:Name>Gate – North</tt:Name></tptz:Preset><tptz:Preset token="5"><tt:Name>Doors:Fault</tt:Name></tptz:Preset></tptz:GetPresetsResponse>')}' ;;
     *'<tptz:GotoPreset '*) printf '%s\\n%s' '${soapDeclaration}' '${soapReply("<tptz:GotoPresetResponse></tptz:GotoPresetResponse>")}' ;;
+    *'<tptz:RelativeMove '*) printf '%s' '<tptz:RelativeMoveResponse/>' ;;
     *'<tptz:GetStatus '*) printf '%s\\n%s' '${soapDeclaration}' '${soapReply('<tptz:GetStatusResponse><tptz:PTZStatus><tt:Position><tt:PanTilt space="http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace" y="0.5" x="0.25"></tt:PanTilt><tt:Zoom space="http://www.onvif.org/ver10/tptz/ZoomSpaces/PositionGenericSpace" x="0"></tt:Zoom></tt:Position><tt:MoveStatus><tt:PanTilt>IDLE</tt:PanTilt><tt:Zoom>IDLE</tt:Zoom></tt:MoveStatus><tt:UtcTime>2026-12-07T05:04:18Z</tt:UtcTime></tptz:PTZStatus></tptz:GetStatusResponse>')}' ;;
     *) printf '%s\\n' '<tds:GetDeviceInformationResponse><tds:Manufacturer>Standin</tds:Manufacturer><tds:Model>E2E-1</tds:Model><tds:FirmwareVersion>0.0.0</tds:FirmwareVersion></tds:GetDeviceInformationResponse>' ;;
   esac ;;
@@ -246,6 +248,26 @@ test("server e2e: ptz_preset on an ONVIF camera resolves the name to its token, 
   expect(failing.chain().map((r) => [r.decision, r.detail])).toEqual([["allow", "preset not sent: preset list unreadable"]]);
 }, 60_000);
 
+test("server e2e: an acknowledged ptz_move signs the camera-reported position before and after it, on VAPIX and on ONVIF", async () => {
+  const vapix = await startServer("viewer", 0);
+  const line = "camera-reported position before: pan=12.5 tilt=-3 zoom=1; after: pan=12.5 tilt=-3 zoom=1";
+  expect(await vapix.call("ptz_move", { camera: "dome", pan: 1 })).toBe(`move sent to dome: pan=1° tilt=0° zoom=0 (vapix); request succeeded; ${line}`);
+  expect(vapix.chain().map((r) => [r.action.tool, r.decision, r.detail, r.outcome_evidence])).toEqual([["ptz_move", "allow", `moved via vapix; ${line}`, "device_acknowledged"]]);
+  const ptz = "http://dome.invalid/axis-cgi/com/ptz.cgi?";
+  expect(vapix.hits()).toBe([`${ptz}query=position`, `${ptz}rpan=1&rtilt=0&rzoom=0`, `${ptz}query=position`].join("\n") + "\n");
+
+  const onvif = await startServer("viewer", 0, { dome: { protocol: "onvif" } });
+  const status = "onvif-generic x=0.25 y=0.5 zoom=0 move=IDLE/IDLE";
+  expect(await onvif.call("ptz_move", { camera: "dome", pan: 1 }))
+    .toBe(`move sent to dome: pan=1° tilt=0° zoom=0 (onvif); request succeeded; camera-reported position before: ${status}; after: ${status}`);
+  expect(onvif.chain().map((r) => [r.decision, r.detail, r.outcome_evidence]))
+    .toEqual([["allow", `moved via onvif; camera-reported position before: ${status}; after: ${status}`, "device_acknowledged"]]);
+  expect(onvif.argv().split("\n-q\n").map((run) => /<s:Body><tptz:(\w+)/.exec(run)?.[1])).toEqual(["GetStatus", "RelativeMove", "GetStatus"]);
+  for (const server of [vapix, onvif]) {
+    expect(Bun.spawnSync([process.execPath, "index.ts", "--verify"], { cwd: server.root, env: server.env }).exitCode).toBe(0);
+  }
+}, 60_000);
+
 test("server e2e: a curl exit other than 0 fails the camera read even when a reply body arrived, and the password reaches curl on stdin only", async () => {
   const controls = mkdtempSync(join(tmpdir(), "onvif-curl-controls-"));
   try {
@@ -334,7 +356,8 @@ test("server e2e: every receipt binds the startup policy bytes and the configure
   }
   expect(receiptsText).toContain(`"policy_sha256":"${policyDigest}","camera_entry_sha256":"${domeDigest}"`);
   expect(receiptsText).toContain(`"policy_sha256":"${policyDigest}","camera_entry_sha256":null`);
-  expect(server.hits()).toBe("http://dome.invalid/axis-cgi/com/ptz.cgi?rpan=1&rtilt=0&rzoom=0\n");
+  // The allowed move reads the position once, then sends; the move failed, so nothing is read after it. Denials sent nothing.
+  expect(server.hits()).toBe("http://dome.invalid/axis-cgi/com/ptz.cgi?query=position\nhttp://dome.invalid/axis-cgi/com/ptz.cgi?rpan=1&rtilt=0&rzoom=0\n");
   const verified = Bun.spawnSync([process.execPath, "index.ts", "--verify"], { cwd: server.root, env: server.env });
   expect(verified.exitCode).toBe(0);
   expect(verified.stdout.toString()).toBe("chain OK — 7 receipts, every hash linked + signature valid; 0 handoff signatures valid, heads present\n");

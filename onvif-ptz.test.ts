@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { getPresetsBody, getStatusBody, gotoPresetBody, gotoPresetReply, presetToken, ptzStatus } from "./onvif-ptz";
+import { getPresetsBody, getStatusBody, gotoPresetBody, gotoPresetReply, presetToken, ptzStatus, ptzStatusLine } from "./onvif-ptz";
 
 // Reply forms read from an AXIS Q6325-LE (AXIS OS 12.11.147) on 2026-12-06: the envelope opening is
 // verbatim, preset names and positions are stand-ins. No GotoPreset reply has been captured.
@@ -219,6 +219,14 @@ test("ONVIF position read: an idle camera reads as one line that does not change
   expect(ptzStatus(ok(still.replace("2026-12-07T05:04:18Z", "2028-02-29T23:59:59Z")))).toEqual({ ok: true, body: line });
   expect(ptzStatus(ok(status(`x="1" ${PAN_TILT} y="-1"`, `x="1e-05" ${ZOOM}`)))).toEqual({ ok: true, body: "onvif-generic x=1 y=-1 zoom=1e-05 move=IDLE/IDLE" });
   expect(ptzStatus(ok(status(`${PAN_TILT} y="9.76599976E-02" x="-9.99999999999999E-01"`, `${ZOOM} x="0.99999999999999"`))).ok).toBe(true);
+});
+
+test("ONVIF position read: the status line is given with whether both axes are idle, and null for a reply that is not the form", () => {
+  expect(ptzStatusLine(ok(still))).toEqual({ line: "onvif-generic x=-0.5056988 y=-0.19313854 zoom=0 move=IDLE/IDLE", idle: true });
+  expect(ptzStatusLine(ok(status(`${PAN_TILT} y="0.5" x="0.25"`, `${ZOOM} x="0.5"`, "<tt:PanTilt>MOVING</tt:PanTilt><tt:Zoom>IDLE</tt:Zoom>"))))
+    .toEqual({ line: "onvif-generic x=0.25 y=0.5 zoom=0.5 move=MOVING/IDLE", idle: false });
+  expect(ptzStatusLine({ ok: false, body: still })).toBeNull();
+  expect(ptzStatusLine(ok(still.replace("<tt:UtcTime>", "<tt:Error>x</tt:Error><tt:UtcTime>")))).toBeNull();
 });
 
 test.each([

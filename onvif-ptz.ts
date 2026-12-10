@@ -148,15 +148,19 @@ function isUtc(text: string): boolean {
   return !Number.isNaN(time.getTime()) && time.toISOString().startsWith(text);
 }
 
-// A GetStatus reply as one comparable line (the reply's UtcTime changes on every read).
-// ok only when the camera reports both axes idle; values are ONVIF generic units, not degrees.
-export function ptzStatus(r: Reply): Reply {
-  const unreadable = { ok: false, body: "not settled: status unreadable" };
+// A GetStatus reply as one comparable line (the reply's UtcTime changes on every read), and whether the camera
+// reports both axes idle; null when the reply is unreadable. Values are ONVIF generic units, not degrees.
+export function ptzStatusLine(r: Reply): { line: string; idle: boolean } | null {
   const match = soapBody(r)?.match(STATUS);
-  if (!match || !isUtc(match[5]!)) return unreadable;
+  if (!match || !isUtc(match[5]!)) return null;
   const panTilt = panTiltOf(match[1]!), zoom = zoomOf(match[2]!);
-  if (!panTilt || !zoom) return unreadable;
-  const position = `onvif-generic x=${panTilt.x} y=${panTilt.y} zoom=${zoom.x} move=${match[3]}/${match[4]}`;
-  const idle = match[3] === "IDLE" && match[4] === "IDLE";
-  return { ok: idle, body: idle ? position : `not settled: ${position}` };
+  if (!panTilt || !zoom) return null;
+  return { line: `onvif-generic x=${panTilt.x} y=${panTilt.y} zoom=${zoom.x} move=${match[3]}/${match[4]}`, idle: match[3] === "IDLE" && match[4] === "IDLE" };
+}
+
+// The status line as a reply for the preset settle: ok only when both axes are idle.
+export function ptzStatus(r: Reply): Reply {
+  const status = ptzStatusLine(r);
+  if (!status) return { ok: false, body: "not settled: status unreadable" };
+  return { ok: status.idle, body: status.idle ? status.line : `not settled: ${status.line}` };
 }

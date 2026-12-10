@@ -13,8 +13,8 @@ import { join } from "node:path";
 import { AarWireProducer, verifyBundleDir, type WireEmitInput } from "./receipts-aar/producer";
 import { checkAarJournal } from "./receipts-aar/journal";
 import { sendPreset, sendSnapshot } from "./receipts-aar/actions";
-import { getPresetsBody, getStatusBody, gotoPresetBody, gotoPresetReply, presetToken, ptzStatus } from "./onvif-ptz";
-import { handoffHeads, hardDenied, registerCommission, verifyHandoffs } from "./commission";
+import { getPresetsBody, getStatusBody, gotoPresetBody, gotoPresetReply, presetToken, ptzStatus, ptzStatusLine } from "./onvif-ptz";
+import { handoffHeads, hardDenied, parseSettlePosition, registerCommission, verifyHandoffs } from "./commission";
 import { snapshotContent } from "./snapshot-content";
 import { parseParams } from "./vapix-params";
 import { parseEventMessage } from "./event-parse";
@@ -22,7 +22,7 @@ import { openEventWebSocket } from "./event-websocket";
 import { deviceText, escapeInvisible } from "./device-text";
 import { clockCheck, clockReceipt, formatClock } from "./clock";
 import { formatDeviceInfo, parseDeviceMeta, parseSnapshotUri, snapshotPath } from "./device-info";
-import { formatPresetRecall } from "./ptz-output";
+import { formatMovePositions, formatPresetRecall } from "./ptz-output";
 import { formatDriftLines, type ConfigDiff } from "./config-drift";
 import { appendLocked, cameraEntrySha256, emptyChainConflict, formatReceiptsText, lastReceiptFrom, missingHandoffHeads, outcomeEvidence, selectReceipts, verifyChain } from "./receipt-chain";
 import { curlRequest } from "./curl-args";
@@ -486,6 +486,25 @@ async function ptzMove(tool: string, camera: string, pan: number, tilt: number, 
   return r.ok && !/^Error/m.test(r.body);
 }
 
+// One sample of where the camera reports its head, for ptz_move, as a line this server writes; no device text
+// reaches it. null when the read failed, threw, carried an Error line or was not the expected form.
+// VAPIX: pan, tilt and zoom as parsed numbers (degrees and zoom units).
+// ONVIF: the validated status line (generic units and the move status). RelativeMove sends the profile token as
+// written, so a token holding `&` or `<`, which GetStatus would escape into another name, is not read.
+async function ptzPosition(tool: string, camera: string): Promise<string | null> {
+  try {
+    const cam = camOf(camera);
+    if (cam.protocol === "onvif") {
+      const profile = cam.profile ?? "profile_1_jpeg";
+      if (/[&<]/.test(profile)) return null;
+      return ptzStatusLine(await soapExchange(tool, camera, getStatusBody(profile)))?.line ?? null;
+    }
+    const r = await vapix(tool, camera, "/axis-cgi/com/ptz.cgi?query=position");
+    const position = r.ok && !/^Error/m.test(r.body) ? parseSettlePosition(r.body) : null;
+    return position && `pan=${position.pan} tilt=${position.tilt} zoom=${position.zoom}`;
+  } catch { return null; }
+}
+
 // AXIS firmware version + product number for AAR source-device metadata.
 async function deviceMeta(tool: string, camera: string): Promise<{ manufacturer: string; model: string; firmware: string }> {
   if (camOf(camera).protocol === "onvif") {
@@ -653,9 +672,13 @@ server.tool("ptz_move", "Relative PTZ move (degrees pan/tilt, zoom steps), bound
     ptzBound(policy[AGENT]?.ptz, pan, tilt, zoom));
   const reason = deny ?? bound ?? rateDenied("actuation");
   if (reason) { receipt("ptz_move", { camera, pan, tilt, zoom }, "deny", reason); return { content: [{ type: "text", text: `DENIED: ${reason}` }], isError: true }; }
+  // One sample of the camera's own position report before the move and one after its acknowledgement (AGENTS.md
+  // ruling 2026-12-09). A read that fails is written as unreadable and never stops or repeats the move.
+  const before = await ptzPosition("ptz_move", camera);
   const ok = await ptzMove("ptz_move", camera, pan, tilt, zoom);
-  receipt("ptz_move", { camera, pan, tilt, zoom }, "allow", ok ? `moved via ${camOf(camera).protocol}` : "transport error");
-  return { content: [{ type: "text", text: ok ? `move sent to ${camera}: pan=${pan}° tilt=${tilt}° zoom=${zoom} (${camOf(camera).protocol}); request succeeded, position not read back` : "move failed" }] };
+  const positions = ok ? formatMovePositions(before, await ptzPosition("ptz_move", camera)) : "";
+  receipt("ptz_move", { camera, pan, tilt, zoom }, "allow", ok ? `moved via ${camOf(camera).protocol}; ${positions}` : "transport error");
+  return { content: [{ type: "text", text: ok ? `move sent to ${camera}: pan=${pan}° tilt=${tilt}° zoom=${zoom} (${camOf(camera).protocol}); request succeeded; ${positions}` : "move failed" }] };
 });
 
 server.tool("config_baseline", "Capture allowed VAPIX parameters as the camera config baseline",

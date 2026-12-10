@@ -57,11 +57,17 @@ the failure to avoid.
    - `write acked but postcondition FAILED (live=…)`: the camera said OK and
      the target value was not confirmed. If `live=` shows a value, that is what
      the camera holds now; if it shows `(read failed)`, the value is unknown.
-   - `move sent to …; request succeeded, position not read back`
-     (`ptz_move`) and a preset recall reply: the request went through. Neither
-     says where the camera points; the after-frame does. A commissioning apply
-     with presets takes each preset that is not already stored at the spec
-     position in turn (move, wait, save). An earlier failure in the apply, a
+   - `move sent to …; request succeeded; camera-reported position before: …;
+     after: …` (`ptz_move`): the request went through, and each position is
+     one sample of what the camera said about itself (degrees and zoom units
+     on VAPIX, ONVIF generic units on ONVIF). The after-sample is taken at
+     once, with no wait, so the head may still have been moving and that
+     position need not be where it ended up; an ONVIF line says so itself
+     (`move=MOVING/IDLE`). `unreadable` means that read told you nothing. A
+     preset recall reply likewise means the request went through. Neither
+     reply says what the view shows; the after-frame does.
+     A commissioning apply with presets takes each preset that is not already
+     stored at the spec position in turn (move, wait, save). An earlier failure in the apply, a
      move or save that is not acknowledged, or a wait that does not settle
      stops the remaining presets; whether each stored position matches the
      spec is checked after all of them. A parameter write, move or save

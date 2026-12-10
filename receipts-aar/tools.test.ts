@@ -8,7 +8,7 @@ import { decodeCbor, toHex } from "aar-kat-harness/harness/cbor";
 import { AarWireProducer, commandDigestHex, verifyBundleDir } from "./producer";
 import { sendPreset, sendSnapshot } from "./actions";
 import { cameraId, presetName } from "../schemas";
-import { formatPresetRecall } from "../ptz-output";
+import { formatMovePositions, formatPresetRecall } from "../ptz-output";
 import { getPresetsBody, getStatusBody, gotoPresetBody, gotoPresetReply, presetToken, ptzStatus } from "../onvif-ptz";
 import { snapshotContent } from "../snapshot-content";
 import { curlRequest } from "../curl-args";
@@ -34,6 +34,7 @@ const gateCode = new Bun.Transpiler({ loader: "ts" }).transformSync(
   + source.slice(source.indexOf('server.tool("get_receipts"'), source.indexOf('\n\n\ntry {', source.indexOf('server.tool("get_receipts"'))),
 );
 const agent = "test-agent";
+const MOVE_POSITIONS = "camera-reported position before: pan=1 tilt=2 zoom=3; after: pan=3 tilt=2 zoom=3";
 function freshPolicy(): Policy {
   return { [agent]: {
     tools: ["list_cameras", "clock_check", "get_snapshot", "ptz_preset", "ptz_move", "get_receipts"],
@@ -392,6 +393,8 @@ function gateHarness(options: HarnessOptions = {}, caller = agent) {
     deviceInfo: async (...args: any[]) => { calls.push(["deviceInfo", ...args]); return "test device"; },
     clockCheck: async (tool: string, camera: string) => { calls.push(["clockCheck", tool, camera]); return clock; },
     ptzMove: async (...args: any[]) => { calls.push(["ptzMove", ...args]); return true; },
+    ptzPosition: async (...args: any[]) => { calls.push(["ptzPosition", ...args]); return `pan=${calls.length} tilt=2 zoom=3`; },
+    formatMovePositions,
     vapixPost: () => { throw Error("unexpected transport"); },
     receipt: (...args: any[]) => {
       chain.push(args);
@@ -484,9 +487,9 @@ for (const [name, camera, reason] of [
 test("PTZ gate wiring: ptz_move dispatches to a PTZ VAPIX camera", async () => {
   const h = gateHarness({ camera: { ptz: true, protocol: "vapix" } });
   const params = { camera: "cam", pan: 1, tilt: 0, zoom: 0 };
-  expect(outputText(await h.handlers.ptz_move!(params))).toBe("move sent to cam: pan=1° tilt=0° zoom=0 (vapix); request succeeded, position not read back");
-  expect(h.calls).toEqual([["ptzMove", "ptz_move", "cam", 1, 0, 0]]);
-  expect(h.chain).toEqual([["ptz_move", params, "allow", "moved via vapix"]]);
+  expect(outputText(await h.handlers.ptz_move!(params))).toBe(`move sent to cam: pan=1° tilt=0° zoom=0 (vapix); request succeeded; ${MOVE_POSITIONS}`);
+  expect(h.calls).toEqual([["ptzPosition", "ptz_move", "cam"], ["ptzMove", "ptz_move", "cam", 1, 0, 0], ["ptzPosition", "ptz_move", "cam"]]);
+  expect(h.chain).toEqual([["ptz_move", params, "allow", `moved via vapix; ${MOVE_POSITIONS}`]]);
 });
 
 test("PTZ gate wiring: ptz_preset dispatches to a PTZ VAPIX camera", async () => {
@@ -646,9 +649,9 @@ test("tool gate wiring: ptz_move enforces actuation rate before dispatch", async
 test("tool gate wiring: ptz_move permits a step at maxStep", async () => {
   const h = gateHarness();
   const params = { camera: "cam", pan: 30, tilt: 0, zoom: 0 };
-  expect(outputText(await h.handlers.ptz_move!(params))).toBe("move sent to cam: pan=30° tilt=0° zoom=0 (vapix); request succeeded, position not read back");
-  expect(h.calls).toEqual([["ptzMove", "ptz_move", "cam", 30, 0, 0]]);
-  expect(h.chain).toEqual([["ptz_move", params, "allow", "moved via vapix"]]);
+  expect(outputText(await h.handlers.ptz_move!(params))).toBe(`move sent to cam: pan=30° tilt=0° zoom=0 (vapix); request succeeded; ${MOVE_POSITIONS}`);
+  expect(h.calls).toEqual([["ptzPosition", "ptz_move", "cam"], ["ptzMove", "ptz_move", "cam", 30, 0, 0], ["ptzPosition", "ptz_move", "cam"]]);
+  expect(h.chain).toEqual([["ptz_move", params, "allow", `moved via vapix; ${MOVE_POSITIONS}`]]);
 });
 
 test("tool gate wiring: ptz_preset requires an agent ptz grant", async () => {
@@ -742,9 +745,9 @@ test("preset ptz grant bounds: zero maxStep still permits a zero-step move", asy
   policy[agent]!.ptz = { maxStep: 0 };
   const h = gateHarness({ policy });
   const params = { camera: "cam", pan: 0, tilt: 0, zoom: 0 };
-  expect(outputText(await h.handlers.ptz_move!(params))).toBe("move sent to cam: pan=0° tilt=0° zoom=0 (vapix); request succeeded, position not read back");
-  expect(h.calls).toEqual([["ptzMove", "ptz_move", "cam", 0, 0, 0]]);
-  expect(h.chain).toEqual([["ptz_move", params, "allow", "moved via vapix"]]);
+  expect(outputText(await h.handlers.ptz_move!(params))).toBe(`move sent to cam: pan=0° tilt=0° zoom=0 (vapix); request succeeded; ${MOVE_POSITIONS}`);
+  expect(h.calls).toEqual([["ptzPosition", "ptz_move", "cam"], ["ptzMove", "ptz_move", "cam", 0, 0, 0], ["ptzPosition", "ptz_move", "cam"]]);
+  expect(h.chain).toEqual([["ptz_move", params, "allow", `moved via vapix; ${MOVE_POSITIONS}`]]);
 });
 
 test("tool gate wiring: get_snapshot enforces snapshot rate before capture", async () => {
