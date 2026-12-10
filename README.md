@@ -21,6 +21,7 @@ The audit trail records what agents *tried*, not just what they did.
 
 <a href="https://github.com/oneshot2001/aar">AAR specification</a> ·
 <a href="docs/aar-alignment.md">Conformance plan</a> ·
+<a href="docs/nist-si-rmf.md">NIST SI RMF map</a> ·
 <a href="#quick-start">Quick start</a> ·
 <a href="https://github.com/oneshot2001/onvif-mcp/issues">Report an issue</a>
 
