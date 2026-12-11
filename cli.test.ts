@@ -149,3 +149,33 @@ test("cli: each setting on the refusal list stops the run with its own message b
   }));
   expect(rows).toEqual(settings.map(([name]) => [name, 2, "", `refusing to send the token with ${name} set\n`]));
 }, 30000);
+
+test("cli: an error text that echoes the token or the gateway URL is printed with each occurrence replaced, on a failed connect and on a failed call", async () => {
+  const message = `["synthetic", process.env.ONVIF_GATEWAY_TOKEN, process.env.ONVIF_GATEWAY_URL, "again", process.env.ONVIF_GATEWAY_TOKEN, process.env.ONVIF_GATEWAY_URL].join(" ")`;
+  const stubs = [
+    ["connect", `globalThis.fetch = async () => { throw new Error(${message}); };`],
+    ["call", `globalThis.fetch = async (input, init) => {
+      if (init?.method === "GET") return new Response(null, { status: 405 });
+      if (init?.method === "POST") {
+        const m = JSON.parse(init.body);
+        if (m.method === "initialize") return Response.json({ jsonrpc: "2.0", id: m.id, result: {
+          protocolVersion: m.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "stub", version: "0" }
+        } });
+        if (m.method === "notifications/initialized") return new Response(null, { status: 202 });
+        if (m.method === "tools/call" && m.params?.name === "echo") throw new Error(${message});
+      }
+      process.exit(97);
+    };`],
+  ] as const;
+  const rows = await Promise.all(stubs.map(async ([name, stub]) => {
+    const shell = `"${process.execPath}" -e '${stub} await import("./cli.ts");' cli.ts echo`;
+    const { code, out, err } = await cli([], {
+      ONVIF_GATEWAY_URL: "http://127.0.0.1:9/mcp", ONVIF_GATEWAY_TOKEN: "stand-in-token",
+    }, shell);
+    return [name, code, out, err];
+  }));
+  expect(rows).toEqual([
+    ["connect", 2, "", "could not connect to the gateway: synthetic [token] [gateway] again [token] [gateway]\n"],
+    ["call", 2, "", "synthetic [token] [gateway] again [token] [gateway]; the call may have run: check get_receipts before retrying\n"],
+  ]);
+}, 30000);
