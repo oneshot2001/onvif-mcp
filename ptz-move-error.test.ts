@@ -216,3 +216,22 @@ test("PTZ move positions: an unreadable read before a move the camera does not a
   expect(h.calls).toEqual(requests("vapix", false));
   expect(JSON.parse(h.lines[0]!)).toMatchObject({ decision: "allow", detail: "transport error", outcome_evidence: "unknown" });
 });
+
+test("PTZ move positions: a VAPIX position reply with an Error line after its first line is unreadable, before and after the move", async () => {
+  const replies = [
+    ["Error on the second line", "pan=9.5\r\nError=PTZ unavailable\r\ntilt=-3.00\r\nzoom=1\r\n"],
+    ["Error on the last line", `${POSITION.body}Error=PTZ unavailable\r\n`],
+    ["Error on the last line, LF endings", "pan=11.5\ntilt=-3.00\nzoom=1\nError=PTZ unavailable\n"],
+  ] as const;
+  const rows = [];
+  for (const [name, body] of replies) {
+    const h = harness("vapix", moved, { position: [{ ok: true, body }] });
+    await h.handlers.ptz_move!(input);
+    rows.push([name, sent(h)]);
+  }
+  expect(rows).toEqual([
+    ["Error on the second line", "moved via vapix; camera-reported position before: unreadable; after: unreadable"],
+    ["Error on the last line", "moved via vapix; camera-reported position before: unreadable; after: unreadable"],
+    ["Error on the last line, LF endings", "moved via vapix; camera-reported position before: unreadable; after: unreadable"],
+  ]);
+}, 30000);
