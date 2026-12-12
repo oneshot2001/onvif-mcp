@@ -56,7 +56,7 @@ export function appendLocked(logPath: string, build: (prev: { seq: number; hash:
       try {
         const owner = fstatSync(fd);
         const contents = readFileSync(fd, "utf8").trim();
-        const pid = Number(contents);
+        const pid = /^[1-9][0-9]*$/.test(contents) ? Number(contents) : NaN;
         const ageMs = Date.now() - owner.mtimeMs;
         let reason: string | undefined;
         if (ageMs > STALE_LOCK_MS) {

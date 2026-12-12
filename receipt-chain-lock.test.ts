@@ -246,3 +246,48 @@ describe("receipt chain locking", () => {
     }
   });
 });
+
+test("receipt chain locking: a lock holding a number in a non-decimal form is reclaimed at once as an invalid pid", async () => {
+  const invalid = ["0x1", "0b1", "0o1", "1e0", "+1", "1.0", "01", "0x2"];
+  const rows = await Promise.all([...invalid, "1"].map(async (contents) => {
+    const root = mkdtempSync(join(tmpdir(), "receipt-chain-nondecimal-lock-"));
+    const log = join(root, "chain.jsonl");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      writeFileSync(log + ".lock", contents);
+      const worker = join(root, "writer.ts");
+      writeFileSync(worker, `
+        import { appendLocked } from ${JSON.stringify(join(import.meta.dir, "receipt-chain.ts"))};
+        import { writeSync } from "node:fs";
+        process.kill = (pid, signal) => {
+          if (signal !== 0) throw new Error("unexpected signal " + signal);
+          writeSync(2, JSON.stringify({ pid, signal }) + "\\n");
+          process.exit(97);
+        };
+        appendLocked(process.argv[2], (prev) => JSON.stringify({ seq: prev.seq + 1, prev: prev.hash, hash: "test-hash" }));
+      `);
+      const child = Bun.spawn([process.execPath, worker, log], {
+        cwd: root, stdin: "ignore", stdout: "ignore", stderr: "pipe",
+      });
+      let watchdogFired = false;
+      timer = setTimeout(() => {
+        if (child.exitCode === null) {
+          watchdogFired = true;
+          child.kill();
+        }
+      }, 10000);
+      const code = await child.exited;
+      const stderr = await new Response(child.stderr).text();
+      return [contents, watchdogFired, code, stderr, existsSync(log) ? readFileSync(log, "utf8") : null, existsSync(log + ".lock")];
+    } finally {
+      clearTimeout(timer);
+      rmSync(root, { recursive: true, force: true });
+    }
+  }));
+  expect(rows).toEqual([
+    ...invalid.map((contents) => [
+      contents, false, 0, "receipt lock reclaimed (invalid pid)\n", '{"seq":1,"prev":"genesis","hash":"test-hash"}\n', false,
+    ]),
+    ["1", false, 97, '{"pid":1,"signal":0}\n', null, true],
+  ]);
+}, 30000);
