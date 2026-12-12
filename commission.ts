@@ -671,7 +671,9 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
         }
       }
     } catch { reference_frame = { state: "failed", reason: "snapshot failed" }; }
-    if (temp && "state" in reference_frame) rmSync(temp, { force: true });
+    if (temp && "state" in reference_frame) {
+      try { rmSync(temp, { force: true }); } catch { console.error("frame temp cleanup failed"); }
+    }
 
     let ptz_position: Scene["ptz_position"] = null;
     if (d.cameras[camera]!.ptz) {
@@ -691,7 +693,7 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
         renameSync(temp, join(dir, reference_frame.file));
       } catch {
         reference_frame = { state: "failed", reason: "snapshot failed" };
-        rmSync(temp, { force: true });
+        try { rmSync(temp, { force: true }); } catch { console.error("frame temp cleanup failed"); }
       }
     }
     const scene: Scene = { reference_frame, ptz_position, location: location === undefined ? null : { text: location, source: "installer-entered, not verified" } };

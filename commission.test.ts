@@ -4049,3 +4049,50 @@ test("commission C-7 confirmation wait: a non-scenario AOA setting added at the 
   expect(h.aoa()).toEqual(edited as ReturnType<typeof h.aoa>);
   expect(h.receipts.at(-1)).toMatchObject({ tool: "commission_apply", decision: "deny", detail: reason });
 }, 30000);
+
+test("commission frame cleanup: a frame temp file that cannot be removed still ends in a signed handoff with a failed reference frame, for a truncated frame and for a failed rename", async () => {
+  const fs = await import("node:fs");
+  const { rmSync: realRm, renameSync: realRename } = fs;
+  const fixture = readFileSync(join(import.meta.dir, "fixtures/scene/synthetic-8x8.jpg"));
+  const denied = () => Object.assign(new Error("permission denied"), { code: "EACCES" });
+  const rows = [];
+  for (const { name, bytes, failRename } of [
+    { name: "truncated frame", bytes: fixture.subarray(0, -2), failRename: false },
+    { name: "complete frame, failed rename", bytes: fixture, failRename: true },
+  ]) {
+    const spies: { mockRestore(): void }[] = [];
+    try {
+      const remove = spyOn(fs, "rmSync");
+      spies.push(remove);
+      remove.mockImplementation((path, options) => {
+        if (basename(String(path)).startsWith(".capture-")) throw denied();
+        return realRm(path, options);
+      });
+      const rename = spyOn(fs, "renameSync");
+      spies.push(rename);
+      rename.mockImplementation((source, dest) => {
+        if (failRename && basename(String(source)).startsWith(".capture-")) throw denied();
+        return realRename(source, dest);
+      });
+      const errors = spyOn(console, "error");
+      spies.push(errors);
+      errors.mockImplementation(() => {});
+
+      const h = harness({ snapshot: async (_tool, _camera, file) => { writeFileSync(file, bytes); return true; } });
+      writeFileSync(join(h.root, "specs/gate.yaml"), "spec: camspec/0.1\nname: gate\nparams:\n  Image.I0.Appearance.Rotation: '180'\n");
+      const reply: { content: unknown; isError?: boolean } = await h.handlers.commission_apply!({ camera: "cam", spec: "gate", approve: true });
+      const dir = join(h.root, "handoff");
+      const files = readdirSync(dir);
+      const frames = files.filter(file => file.endsWith(".json")).map(file => JSON.parse(readFileSync(join(dir, file), "utf8")).scene.reference_frame);
+      const { count, bad } = verifyHandoffs(h.root, h.publicKey);
+      rows.push([name, reply.isError === true, h.state["Image.I0.Appearance.Rotation"], frames,
+        files.filter(file => file.startsWith(".capture-")).length, errors.mock.calls.map(args => args.join(" ")), [count, bad]]);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+  }
+  expect(rows).toEqual([
+    ["truncated frame", false, "180", [{ state: "failed", reason: "not a complete JPEG" }], 1, ["frame temp cleanup failed"], [1, []]],
+    ["complete frame, failed rename", false, "180", [{ state: "failed", reason: "snapshot failed" }], 1, ["frame temp cleanup failed"], [1, []]],
+  ]);
+}, 30000);
