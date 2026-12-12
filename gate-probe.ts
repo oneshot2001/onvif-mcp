@@ -5,7 +5,13 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 const [url, agent] = [process.argv[2]!, process.argv[3]!];
 const token = process.env.GW_TOKEN!;
 const calls: Array<[string, Record<string, unknown>]> = JSON.parse(process.argv[4] ?? "[]");
-const transport = new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { authorization: `Bearer ${token}` } } });
+const target = new URL(url);
+const loopback = ["127.0.0.1", "[::1]", "localhost"].includes(target.hostname);
+if (target.protocol !== "https:" && !(target.protocol === "http:" && loopback)) {
+  console.error("gate-probe: the gateway URL must be https (http only on loopback)");
+  process.exit(2);
+}
+const transport = new StreamableHTTPClientTransport(target, { requestInit: { headers: { authorization: `Bearer ${token}` } } });
 const client = new Client({ name: `gate-probe-${agent}`, version: "0" });
 await client.connect(transport);
 const tools = (await client.listTools()).tools.map((t) => t.name);

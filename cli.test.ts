@@ -179,3 +179,25 @@ test("cli: an error text that echoes the token or the gateway URL is printed wit
     ["call", 2, "", "synthetic [token] [gateway] again [token] [gateway]; the call may have run: check get_receipts before retrying\n"],
   ]);
 }, 30000);
+
+test("gate-probe: a plain http gateway URL off loopback stops the run before any request is sent", async () => {
+  const refusal = "gate-probe: the gateway URL must be https (http only on loopback)\n";
+  const expected: Array<[string, number, string, string]> = [
+    ["http://gateway.example:8443/mcp", 2, "", refusal],
+    ["http://192.0.2.10:8443/mcp", 2, "", refusal],
+    ["http://127.0.0.1:9/mcp", 97, "", ""],
+    ["http://localhost:9/mcp", 97, "", ""],
+    ["http://[::1]:9/mcp", 97, "", ""],
+    ["https://gateway.example:8443/mcp", 97, "", ""],
+    ["http://localhost.example:9/mcp", 2, "", refusal],
+    ["http://127.0.0.2:9/mcp", 2, "", refusal],
+    ["http://0.0.0.0:9/mcp", 2, "", refusal],
+    ["ftp://localhost/mcp", 2, "", refusal],
+  ];
+  const rows = await Promise.all(expected.map(async ([target]) => {
+    const shell = `"${process.execPath}" -e 'globalThis.fetch = async () => process.exit(97); await import("./gate-probe.ts");' gate-probe.ts '${target}' probe-agent`;
+    const { code, out, err } = await cli([], { GW_TOKEN: "stand-in-token" }, shell);
+    return [target, code, out, err];
+  }));
+  expect(rows).toEqual(expected);
+}, 30000);
