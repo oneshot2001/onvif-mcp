@@ -11,6 +11,18 @@ if (target.protocol !== "https:" && !(target.protocol === "http:" && loopback)) 
   console.error("gate-probe: the gateway URL must be https (http only on loopback)");
   process.exit(2);
 }
+const tlsCheck = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+if (tlsCheck !== undefined && tlsCheck !== "1") {
+  console.error("gate-probe: refusing to send the token with NODE_TLS_REJECT_UNAUTHORIZED set (only 1 is accepted)");
+  process.exit(2);
+}
+for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "BUN_CONFIG_VERBOSE_FETCH",
+  "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_USE_SYSTEM_CA", "BUN_OPTIONS"]) {
+  if (process.env[name]) {
+    console.error(`gate-probe: refusing to send the token with ${name} set`);
+    process.exit(2);
+  }
+}
 const transport = new StreamableHTTPClientTransport(target, { requestInit: { headers: { authorization: `Bearer ${token}` } } });
 const client = new Client({ name: `gate-probe-${agent}`, version: "0" });
 await client.connect(transport);

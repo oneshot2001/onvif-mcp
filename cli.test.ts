@@ -201,3 +201,36 @@ test("gate-probe: a plain http gateway URL off loopback stops the run before any
   }));
   expect(rows).toEqual(expected);
 }, 30000);
+
+test("gate-probe: a TLS-off or proxy setting stops the run before any request is sent", async () => {
+  const proxy = "http://192.0.2.99:3128";
+  const tls = "gate-probe: refusing to send the token with NODE_TLS_REJECT_UNAUTHORIZED set (only 1 is accepted)\n";
+  const refusal = (name: string) => `gate-probe: refusing to send the token with ${name} set\n`;
+  const expected: Array<[Record<string, string>, number, string, string]> = [
+    [{ NODE_TLS_REJECT_UNAUTHORIZED: "0" }, 2, "", tls],
+    [{ NODE_TLS_REJECT_UNAUTHORIZED: "false" }, 2, "", tls],
+    [{ NODE_TLS_REJECT_UNAUTHORIZED: "1" }, 97, "", ""],
+    [{ HTTP_PROXY: proxy }, 2, "", refusal("HTTP_PROXY")],
+    [{ HTTPS_PROXY: proxy }, 2, "", refusal("HTTPS_PROXY")],
+    [{ ALL_PROXY: proxy }, 2, "", refusal("ALL_PROXY")],
+    [{ http_proxy: proxy }, 2, "", refusal("http_proxy")],
+    [{ https_proxy: proxy }, 2, "", refusal("https_proxy")],
+    [{ all_proxy: proxy }, 2, "", refusal("all_proxy")],
+    [{ BUN_CONFIG_VERBOSE_FETCH: "curl" }, 2, "", refusal("BUN_CONFIG_VERBOSE_FETCH")],
+    [{ SSL_CERT_FILE: "/dev/null" }, 2, "", refusal("SSL_CERT_FILE")],
+    [{ SSL_CERT_DIR: "/dev/null" }, 2, "", refusal("SSL_CERT_DIR")],
+    [{ NODE_USE_SYSTEM_CA: "1" }, 2, "", refusal("NODE_USE_SYSTEM_CA")],
+    [{ BUN_OPTIONS: "--use-system-ca" }, 2, "", refusal("BUN_OPTIONS")],
+    [{}, 97, "", ""],
+    [{ NODE_TLS_REJECT_UNAUTHORIZED: "01" }, 2, "", tls],
+    [{ HTTP_PROXY: "" }, 97, "", ""],
+    [{ NODE_TLS_REJECT_UNAUTHORIZED: "0", HTTP_PROXY: proxy }, 2, "", tls],
+    [{ HTTP_PROXY: proxy, HTTPS_PROXY: proxy }, 2, "", refusal("HTTP_PROXY")],
+  ];
+  const shell = `"${process.execPath}" -e 'globalThis.fetch = async () => process.exit(97); await import("./gate-probe.ts");' gate-probe.ts 'https://gateway.example:8443/mcp' probe-agent`;
+  const rows = await Promise.all(expected.map(async ([settings]) => {
+    const { code, out, err } = await cli([], { GW_TOKEN: "stand-in-token", ...settings }, shell);
+    return [settings, code, out, err];
+  }));
+  expect(rows).toEqual(expected);
+}, 30000);
