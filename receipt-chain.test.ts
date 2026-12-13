@@ -152,3 +152,38 @@ describe("last receipt parsing", () => {
       .toThrow(/^receipt chain corrupt:/);
   });
 });
+
+test("camera entry digest: null and undefined params give null instead of throwing", async () => {
+  const { cameraEntrySha256 } = await import("./receipt-chain");
+  const cameras = { cam: { base: "http://stand-in.invalid", user: "stand-in" } };
+  function digest(params: unknown, granted: readonly string[] | undefined) {
+    try {
+      return cameraEntrySha256(cameras, granted, params);
+    } catch (error) {
+      return `threw ${(error as Error).name}`;
+    }
+  }
+
+  const rows = [
+    ["null", digest(null, ["cam"])],
+    ["undefined", digest(undefined, ["cam"])],
+    ["{}", digest({}, ["cam"])],
+    ["granted camera", digest({ camera: "cam" }, ["cam"])],
+    ["case-changed camera", digest({ camera: "CAM" }, ["cam"])],
+    ["no grant list", digest({ camera: "cam" }, undefined)],
+    ["string params", digest("cam", ["cam"])],
+    ["number params", digest(7, ["cam"])],
+    ["non-string camera", digest({ camera: ["cam"] }, ["cam"])],
+  ];
+  expect(rows).toEqual([
+    ["null", null],
+    ["undefined", null],
+    ["{}", null],
+    ["granted camera", "84fb92521fd127f6937cb1bccd04d32f9f17991bbf463c8c428c07c79998082a"],
+    ["case-changed camera", null],
+    ["no grant list", null],
+    ["string params", null],
+    ["number params", null],
+    ["non-string camera", null],
+  ]);
+}, 30000);

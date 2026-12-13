@@ -9,7 +9,7 @@ export const STALE_LOCK_MS = 60_000;
 // An ungranted id gives null, so this field does not reveal whether it is configured.
 // This is not a confidentiality guarantee for the complete denial response or its AAR artifacts.
 export function cameraEntrySha256(cameras: Record<string, unknown>, granted: readonly string[] | undefined, params: unknown): string | null {
-  const camera = (params as { camera?: unknown }).camera;
+  const camera = params !== null && typeof params === "object" ? (params as { camera?: unknown }).camera : undefined;
   if (typeof camera !== "string" || !granted?.includes(camera)) return null;
   return createHash("sha256").update(JSON.stringify(cameras[camera])).digest("hex");
 }
