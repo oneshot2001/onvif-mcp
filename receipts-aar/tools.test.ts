@@ -1109,3 +1109,51 @@ test("camera request encoding: ptz_preset percent-encodes the preset name in the
   expect(h.chain).toEqual([["ptz_preset", { camera: "cam", preset }, "allow", "preset recalled (vapix)"]]);
   expect(outputText(result)).not.toContain("DENIED:");
 });
+
+test("get_snapshot: a reply without both JPEG markers returns no image and is signed unknown", async () => {
+  const frame = fs.readFileSync(join(repo, "fixtures", "scene", "synthetic-8x8.jpg"));
+  const write = fs.writeFileSync;
+  let bytes: Buffer;
+  spies.push(spyOn(fs, "writeFileSync").mockImplementation((...args: Parameters<typeof write>) => {
+    if (typeof args[0] === "string" && basename(args[0]).startsWith("snap-cam-")) args[1] = bytes;
+    write(...args);
+  }));
+  const h = harness("ok");
+  const rows = [];
+  for (const [label, data] of [
+    ["six-byte fragment", Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])],
+    ["start marker, no end marker", frame.subarray(0, -2)],
+    ["end marker, no start marker", frame.subarray(2)],
+    ["byte after the end marker", Buffer.concat([frame, Buffer.from([0x00])])],
+    ["whole frame", frame],
+    ["two markers only", Buffer.from([0xff, 0xd8, 0xff, 0xd9])],
+    ["wrong first byte", Buffer.from([0x00, 0xd8, 0xff, 0xd9])],
+    ["wrong penultimate byte", Buffer.from([0xff, 0xd8, 0x00, 0xd9])],
+    ["wrong last byte", Buffer.from([0xff, 0xd8, 0xff, 0x00])],
+  ] as const) {
+    bytes = data;
+    const reply = await h.handlers.get_snapshot!({ camera: "cam" });
+    const text = outputText(reply);
+    const receipt = h.signedReceipts().at(-1);
+    const file = receipt.detail.match(/^saved (.+)$/)?.[1];
+    const saved = !!file && fs.existsSync(file) && fs.readFileSync(file).equals(bytes)
+      && receipt.result_sha256 === createHash("sha256").update(bytes).digest("hex");
+    const dir = text.match(/^aar-bundle: (.+)$/m)![1]!;
+    const wire = decodeCbor(fs.readFileSync(join(dir, "bundle.cbor"))) as any;
+    const records = wire.artifacts.receipts.map(([record]: [Uint8Array]) => decodeCbor(record));
+    const outcome = records.find((r: any) => r.kind === "outcome_observation");
+    rows.push([label, reply.content.map((c: any) => c.type), text.includes("invalid JPEG"), saved,
+      receipt.outcome_evidence, outcome.body.state, outcome.evidence.outcome.level]);
+  }
+  expect(rows).toEqual([
+    ["six-byte fragment", ["text"], true, true, "unknown", "unknown", "unknown"],
+    ["start marker, no end marker", ["text"], true, true, "unknown", "unknown", "unknown"],
+    ["end marker, no start marker", ["text"], true, true, "unknown", "unknown", "unknown"],
+    ["byte after the end marker", ["text"], true, true, "unknown", "unknown", "unknown"],
+    ["whole frame", ["image", "text"], false, true, "device_acknowledged", "consistent", "device_acknowledged"],
+    ["two markers only", ["image", "text"], false, true, "device_acknowledged", "consistent", "device_acknowledged"],
+    ["wrong first byte", ["text"], true, true, "unknown", "unknown", "unknown"],
+    ["wrong penultimate byte", ["text"], true, true, "unknown", "unknown", "unknown"],
+    ["wrong last byte", ["text"], true, true, "unknown", "unknown", "unknown"],
+  ]);
+}, 30000);

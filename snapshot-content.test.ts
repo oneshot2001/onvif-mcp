@@ -30,6 +30,8 @@ test("snapshot reply size: a frame of CAMERA_REPLY_MAX_BYTES fits one MCP stdio 
     const jpeg = Buffer.alloc(size);
     jpeg[0] = 0xff;
     jpeg[1] = 0xd8;
+    jpeg[size - 2] = 0xff;
+    jpeg[size - 1] = 0xd9;
     const content = snapshotContent(jpeg, "/" + "p".repeat(1023), hash, "\n" + "a".repeat(1023));
     expect(content[0]!.type).toBe("image");
     const message = { jsonrpc: "2.0" as const, id: Number.MAX_SAFE_INTEGER, result: { content } };

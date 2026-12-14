@@ -587,21 +587,23 @@ server.tool("get_snapshot", "Capture a JPEG snapshot from a camera; returns the 
   const parameters = { file: file.split("/").pop()! };
   let jpeg: Buffer | undefined;
   let sent = false;
+  let acknowledged = false;
   const aar = await emitAar("get_snapshot", camera, "camera.stream.view", parameters, startedAt, { send: async (_t0, commandDigest) => {
     sent = true;
-    return sendSnapshot(async () => {
+    const result = await sendSnapshot(async () => {
       const ok = await runAsDispatch(commandDigest, () => snapshot("get_snapshot", camera, file));
       if (ok && existsSync(file)) jpeg = readFileSync(file);
       return jpeg;
     });
+    acknowledged = result.dispatch.outcomeLevel === "device_acknowledged";
+    return result;
   } });
   if (!jpeg) {
     receipt("get_snapshot", { camera }, "allow", sent ? "capture FAILED" : "capture not dispatched");
     return { content: [{ type: "text", text: (sent ? "capture failed" : "capture not dispatched") + aar }] };
   }
   const h = createHash("sha256").update(jpeg).digest("hex");
-  const jpegValid = jpeg.length > 2 && jpeg[0] === 0xff && jpeg[1] === 0xd8;
-  receipt("get_snapshot", { camera }, "allow", `saved ${file}`, h, jpegValid ? "device_acknowledged" : "unknown");
+  receipt("get_snapshot", { camera }, "allow", `saved ${file}`, h, acknowledged ? "device_acknowledged" : "unknown");
   return { content: snapshotContent(jpeg, file, h, aar) };
 });
 

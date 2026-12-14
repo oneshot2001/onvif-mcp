@@ -1,5 +1,6 @@
 import { REAL_CLOCK_BOUND_SECONDS } from "aar-kat-harness/demo/ep/wire-builder";
 import { CURL_TIMEOUT_SECONDS } from "../curl-args";
+import { completeJpeg } from "../snapshot-content";
 import { jsonBytes, type WireSendResult } from "./producer";
 
 type Response = { ok: boolean; body: string };
@@ -9,7 +10,7 @@ export async function sendSnapshot(capture: () => Promise<Uint8Array | undefined
   const dispatchedAt = seconds();
   const jpeg = await capture();
   const outcomeObservedAt = seconds();
-  const valid = jpeg !== undefined && jpeg.length > 2 && jpeg[0] === 0xff && jpeg[1] === 0xd8;
+  const valid = jpeg !== undefined && completeJpeg(jpeg);
   return { jpeg, dispatchedAt, outcomeObservedAt, dispatch: {
     status: jpeg === undefined ? 0 : 200, responseBody: jpeg ?? new Uint8Array(),
     outcomeLevel: valid ? "device_acknowledged" : "unknown", outcomeState: valid ? "consistent" : "unknown",
