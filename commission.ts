@@ -5,6 +5,7 @@ import { cameraId, specRef, tracksRef } from "./schemas";
 import { readTracks, replay, REPLAY_NOTE } from "./replay";
 import { cameraNotAllowlisted, ptzGranted } from "./policy-check";
 import { deviceText, escapeInvisible } from "./device-text";
+import { completeJpeg } from "./snapshot-content.ts";
 import type { ClockResult } from "./clock";
 import type { RequestId } from "@modelcontextprotocol/sdk/types.js";
 import type { Confirm } from "./confirm";
@@ -665,7 +666,7 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
         const captured_after = new Date().toISOString();
         if (ok === true && existsSync(temp)) {
           const bytes = readFileSync(temp);
-          if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes.at(-2) === 0xff && bytes.at(-1) === 0xd9) {
+          if (completeJpeg(bytes)) {
             reference_frame = { file: "", sha256: createHash("sha256").update(bytes).digest("hex"), captured_before, captured_after };
           } else reference_frame = { state: "failed", reason: "not a complete JPEG" };
         }
