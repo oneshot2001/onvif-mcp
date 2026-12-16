@@ -1,4 +1,4 @@
-// The injected clock returns milliseconds, like Date.now.
+// The injected clock returns monotonic milliseconds.
 export function makeLimiter(now: () => number) {
   const calls = new Map<string, number[]>();
   return {

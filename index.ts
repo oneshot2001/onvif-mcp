@@ -157,7 +157,7 @@ if (policyKeyProblem !== null) {
   console.error(policyKeyProblem);
   process.exit(1);
 }
-const limiter = makeLimiter(Date.now);
+const limiter = makeLimiter(() => performance.now());
 const policyRateProblem = unratedActuation(policy);
 if (policyRateProblem !== null) {
   console.error(policyRateProblem);

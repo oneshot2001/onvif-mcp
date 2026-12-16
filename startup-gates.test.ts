@@ -85,7 +85,7 @@ function runPolicyKeyGate(agents: unknown) {
   return runGate(`
     ${importHelper("policyShapeProblem, unknownAgentKey", "policy-check.ts")}
     const AGENT = "viewer";
-  `, slice('const policyBytes = readFileSync(join(ROOT, "policy.json"));', "const limiter = makeLimiter(Date.now);"));
+  `, slice('const policyBytes = readFileSync(join(ROOT, "policy.json"));', "const limiter = makeLimiter(() => performance.now());"));
 }
 
 test("policy key wiring: an unknown key in another agent exits 1 with the exact diagnostic", () => {
@@ -380,7 +380,7 @@ function runPolicyShapeGate(document: string) {
   return runGate(`
     ${importHelper("policyShapeProblem, unknownAgentKey", "policy-check.ts")}
     const AGENT = "viewer";
-  `, slice('const policyBytes = readFileSync(join(ROOT, "policy.json"));', "const limiter = makeLimiter(Date.now);"));
+  `, slice('const policyBytes = readFileSync(join(ROOT, "policy.json"));', "const limiter = makeLimiter(() => performance.now());"));
 }
 
 test("policy shape wiring: a wrong-typed policy file exits 1 with the one-line diagnostic before startup continues", () => {
