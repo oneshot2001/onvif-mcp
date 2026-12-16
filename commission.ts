@@ -5,7 +5,7 @@ import { cameraId, specRef, tracksRef } from "./schemas";
 import { readTracks, replay, REPLAY_NOTE } from "./replay";
 import { cameraNotAllowlisted, ptzGranted } from "./policy-check";
 import { deviceText, escapeInvisible } from "./device-text";
-import { completeJpeg } from "./snapshot-content.ts";
+import { completeJpeg } from "./snapshot-content";
 import type { ClockResult } from "./clock";
 import type { RequestId } from "@modelcontextprotocol/sdk/types.js";
 import type { Confirm } from "./confirm";
