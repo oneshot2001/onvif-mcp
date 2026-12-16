@@ -17,8 +17,7 @@
       ],
       "cameras": [
         "q6358",
-        "q6325",
-        "p3285"
+        "q6325"
       ],
       "ptz": {
         "maxStep": 30,
@@ -42,9 +41,7 @@
       "tools": [
         "get_snapshot"
       ],
-      "cameras": [
-        "p3285"
-      ],
+      "cameras": [],
       "rate": {
         "snapshotPerMin": 30
       }
@@ -58,8 +55,7 @@
       ],
       "cameras": [
         "q6358",
-        "q6325",
-        "p3285"
+        "q6325"
       ],
       "rate": {
         "snapshotPerMin": 30
@@ -74,8 +70,7 @@
       ],
       "cameras": [
         "q6358",
-        "q6325",
-        "p3285"
+        "q6325"
       ],
       "rate": {
         "snapshotPerMin": 30
@@ -91,8 +86,7 @@
       ],
       "cameras": [
         "q6358",
-        "q6325",
-        "p3285"
+        "q6325"
       ],
       "rate": {
         "snapshotPerMin": 30
@@ -117,8 +111,7 @@
       ],
       "cameras": [
         "q6358",
-        "q6325",
-        "p3285"
+        "q6325"
       ],
       "rate": {
         "snapshotPerMin": 30
@@ -143,8 +136,7 @@
       ],
       "cameras": [
         "q6358",
-        "q6325",
-        "p3285"
+        "q6325"
       ],
       "rate": {
         "snapshotPerMin": 30

@@ -75,7 +75,7 @@ Commit `handoff/` (like `baselines/`). `bun index.ts --verify` must also verify 
 `Home` on q6358. Values must be safe to apply repeatedly (idempotent) on the lab cams.
 
 ## Acceptance (Claude runs these live; you run them too if creds resolve)
-1. `commission_plan lab-baseline` on each of q6358/q6325/p3285 returns a diff with no writes and a receipt.
+1. `commission_plan lab-baseline` on each of q6358/q6325 (and p3285 until it left `cameras.json` on 2026-12-15) returns a diff with no writes and a receipt.
 2. `commission_apply approve:true` → `passed:true`, handoff JSON written and signed; second run → empty plan, `passed:true`.
 3. Mutate one param out-of-band (`config_remediate` in reverse is fine) → `commission_verify` → `passed:false` with the exact param.
 4. Force a verify failure (test hook: env `COMMISSION_FAIL_PARAM=<name>` makes verify treat that param as mismatched) → rollback performed, re-verify OK, `rolled_back:true`, artifact still signed.
