@@ -149,7 +149,7 @@ describe("commission handoff evidence", () => {
       expect([...fixture.subarray(-2)]).toEqual([0xff, 0xd9]);
       const bytes = truncated ? fixture.subarray(0, -2) : fixture;
       const h = harness({ snapshot: async (_tool, _camera, file) => { writeFileSync(file, bytes); return true; } });
-      writeFileSync(join(h.root, "specs/evidence.yaml"), "spec: camspec/0.1\nname: evidence\n");
+      writeFileSync(join(h.root, "specs/evidence.yaml"), "spec: camspec/0.1\nname: evidence\nparams: { Image.I0.Appearance.Rotation: '0' }\n");
       const out = JSON.parse((await h.handlers.commission_verify!({ camera: "cam", spec: "evidence" })).content[0]!.text);
       expect(out.passed).toBeTrue();
       const handoff = JSON.parse(readFileSync(out.handoff, "utf8"));
@@ -698,7 +698,7 @@ observe: { seconds: 0 }
 
   test("commission_plan does not parse failed device metadata", async () => {
     const h = harness();
-    writeFileSync(join(h.root, "specs", "metadata.yaml"), "spec: camspec/0.1\nname: metadata\n");
+    writeFileSync(join(h.root, "specs", "metadata.yaml"), "spec: camspec/0.1\nname: metadata\nparams: { Image.I0.Appearance.Rotation: '0' }\n");
     const vapix = h.deps.vapix;
     h.deps.vapix = async (tool, camera, path) => path.includes("Brand.ProdShortName")
       ? { ok: false, body: "<html>401 Unauthorized</html>" } : vapix(tool, camera, path);
@@ -715,7 +715,7 @@ observe: { seconds: 0 }
     ["commission_apply", true],
   ] as const)("%s preserves the full raw mismatched model in receipts (approve=%s)", async (tool, approve) => {
     const h = harness();
-    writeFileSync(join(h.root, "specs", "model.yaml"), "spec: camspec/0.1\nname: model\napplies_to: { models: [AXIS TEST] }\n");
+    writeFileSync(join(h.root, "specs", "model.yaml"), "spec: camspec/0.1\nname: model\napplies_to: { models: [AXIS TEST] }\nparams: { Image.I0.Appearance.Rotation: '0' }\n");
     const model = "AXIS\u2028DENIED:\u000boverride" + "x".repeat(300);
     const vapix = h.deps.vapix;
     h.deps.vapix = async (tool, camera, path) => path.includes("Brand.ProdShortName")
@@ -771,7 +771,7 @@ observe: { seconds: 0 }
 
   test("quotes a mismatched device model containing a line separator and VT on one line", async () => {
     const h = harness();
-    writeFileSync(join(h.root, "specs", "model.yaml"), "spec: camspec/0.1\nname: model\napplies_to: { models: [AXIS TEST] }\n");
+    writeFileSync(join(h.root, "specs", "model.yaml"), "spec: camspec/0.1\nname: model\napplies_to: { models: [AXIS TEST] }\nparams: { Image.I0.Appearance.Rotation: '0' }\n");
     const vapix = h.deps.vapix;
     h.deps.vapix = async (tool, camera, path) => path.includes("Brand.ProdShortName")
       ? { ok: true, body: "root.Brand.ProdShortName=AXIS\u2028DENIED:\u000boverride\n" } : vapix(tool, camera, path);
@@ -1079,7 +1079,7 @@ observe: { seconds: 0 }
     const plan = await h.handlers.commission_plan!({ camera: "cam", spec: "plan" });
     const dry = await h.handlers.commission_apply!({ camera: "cam", spec: "plan", approve: false });
     expect(JSON.parse(dry.content[0]!.text)).toEqual(JSON.parse(plan.content[0]!.text));
-    expect(JSON.parse(plan.content[0]!.text)).toEqual({ diff: [{ param: "Image.I0.Appearance.Rotation", current: "0", desired: "180" }], presets: [], scenarios: [], warnings: [] });
+    expect(JSON.parse(plan.content[0]!.text)).toEqual({ diff: [{ param: "Image.I0.Appearance.Rotation", current: "0", desired: "180" }], presets: [], skipped_presets: ["Home"], scenarios: [], warnings: [] });
     expect(h.writes).toEqual([]);
   });
 
@@ -1118,7 +1118,7 @@ observe: { seconds: 0 }
 
   test.each(["commission_apply", "commission_verify"] as const)("%s awaits the clock before finishing and captures its receipts", async (tool) => {
     const h = harness();
-    writeFileSync(join(h.root, "specs", "clock.yaml"), "spec: camspec/0.1\nname: clock\n");
+    writeFileSync(join(h.root, "specs", "clock.yaml"), "spec: camspec/0.1\nname: clock\nparams: { Image.I0.Appearance.Rotation: '0' }\n");
     let observed: ClockResult | undefined;
     const clock = spyOn(h.deps, "clockCheck").mockImplementation(async () => {
       expect(h.receipts.at(-1)!.detail).toBe("verification passed");
@@ -1159,7 +1159,7 @@ observe: { seconds: 0 }
 
     test.each(["sign", "write"])(`${tool} surfaces handoff %s errors after awaiting the clock`, async (failure) => {
       const h = harness();
-      writeFileSync(join(h.root, "specs", "clock.yaml"), "spec: camspec/0.1\nname: clock\n");
+      writeFileSync(join(h.root, "specs", "clock.yaml"), "spec: camspec/0.1\nname: clock\nparams: { Image.I0.Appearance.Rotation: '0' }\n");
       if (failure === "sign") h.deps.privateKey = "invalid key";
       else writeFileSync(join(h.root, "handoff"), "blocks directory creation");
       const clock = spyOn(h.deps, "clockCheck");
@@ -1173,7 +1173,7 @@ observe: { seconds: 0 }
 
   test("verify records signed notes immediately after observation", async () => {
     const h = harness();
-    writeFileSync(join(h.root, "specs", "verify.yaml"), "spec: camspec/0.1\nname: verify\n");
+    writeFileSync(join(h.root, "specs", "verify.yaml"), "spec: camspec/0.1\nname: verify\nparams: { Image.I0.Appearance.Rotation: '0' }\n");
     const notes = "walk test at 10:41, two zone entries, count stayed 0";
     const result = await h.handlers.commission_verify!({ camera: "cam", spec: "verify", notes });
     const out = JSON.parse(result.content[0]!.text);
@@ -1185,7 +1185,7 @@ observe: { seconds: 0 }
 
   test("verify without notes records null", async () => {
     const h = harness();
-    writeFileSync(join(h.root, "specs", "verify.yaml"), "spec: camspec/0.1\nname: verify\n");
+    writeFileSync(join(h.root, "specs", "verify.yaml"), "spec: camspec/0.1\nname: verify\nparams: { Image.I0.Appearance.Rotation: '0' }\n");
     const result = await h.handlers.commission_verify!({ camera: "cam", spec: "verify" });
     const out = JSON.parse(result.content[0]!.text);
     expect(JSON.parse(readFileSync(out.handoff, "utf8")).notes).toBeNull();
@@ -1194,7 +1194,7 @@ observe: { seconds: 0 }
 
   test("verifyHandoffs promptly rejects FIFO and symlink JSON candidates beside a valid signed handoff", async () => {
     const h = harness();
-    writeFileSync(join(h.root, "specs", "verify.yaml"), "spec: camspec/0.1\nname: verify\n");
+    writeFileSync(join(h.root, "specs", "verify.yaml"), "spec: camspec/0.1\nname: verify\nparams: { Image.I0.Appearance.Rotation: '0' }\n");
     const result = await h.handlers.commission_verify!({ camera: "cam", spec: "verify" });
     const { handoff } = JSON.parse(result.content[0]!.text);
     expect(verifyHandoffs(h.root, h.publicKey)).toMatchObject({ count: 1, bad: [] });
@@ -1414,7 +1414,7 @@ describe("scene reference", () => {
   const position = fixture("q6358-ptz-position.txt").toString();
   const sceneHarness = (ptz = true) => {
     const h = harness({ ptz });
-    writeFileSync(join(h.root, "specs/scene.yaml"), "spec: camspec/0.1\nname: scene\n");
+    writeFileSync(join(h.root, "specs/scene.yaml"), "spec: camspec/0.1\nname: scene\nparams: { Image.I0.Appearance.Rotation: '0' }\n");
     const vapix = h.deps.vapix;
     h.deps.vapix = async (tool, camera, path) => path.includes("query=position") ? { ok: true, body: position } : vapix(tool, camera, path);
     return h;
@@ -1527,7 +1527,7 @@ describe("scene reference", () => {
 describe("changes since previous handoff", () => {
   const setup = () => {
     const h = harness({ ptz: true });
-    writeFileSync(join(h.root, "specs/scene.yaml"), "spec: camspec/0.1\nname: scene\n");
+    writeFileSync(join(h.root, "specs/scene.yaml"), "spec: camspec/0.1\nname: scene\nparams: { Image.I0.Appearance.Rotation: '0' }\n");
     h.deps.cameras = { q6358: { ptz: true }, q6325: { ptz: true } };
     h.deps.policy["claude-main"]!.cameras = ["q6358", "q6325"];
     const vapix = h.deps.vapix;
@@ -2405,7 +2405,7 @@ test("commission handoff evidence guards: a frame without the JPEG start-of-imag
     const bytes = Buffer.from(fixture);
     bytes[index] = 0x00;
     const h = harness({ snapshot: async (_tool, _camera, file) => { writeFileSync(file, bytes); return true; } });
-    writeFileSync(join(h.root, "specs/evidence.yaml"), "spec: camspec/0.1\nname: evidence\n");
+    writeFileSync(join(h.root, "specs/evidence.yaml"), "spec: camspec/0.1\nname: evidence\nparams: { Image.I0.Appearance.Rotation: '0' }\n");
     const out = JSON.parse((await h.handlers.commission_verify!({ camera: "cam", spec: "evidence" })).content[0]!.text);
     expect(out.passed).toBeTrue();
     const handoff = JSON.parse(readFileSync(out.handoff, "utf8"));
@@ -4095,4 +4095,63 @@ test("commission frame cleanup: a frame temp file that cannot be removed still e
     ["truncated frame", false, "180", [{ state: "failed", reason: "not a complete JPEG" }], 1, ["frame temp cleanup failed"], [1, []]],
     ["complete frame, failed rename", false, "180", [{ state: "failed", reason: "snapshot failed" }], 1, ["frame temp cleanup failed"], [1, []]],
   ]);
+}, 30000);
+
+test("commission checks nothing: a spec with no check on the camera is refused in plan, apply and verify before any camera request, and skipped presets are named", async () => {
+  const parameter = "params: { Image.I0.Appearance.Rotation: '0' }\n";
+  const presets = "presets:\n  Gate: { pan: 10, tilt: -5, zoom: 100 }\n  Dock: { pan: 20, tilt: -5, zoom: 100 }\n";
+  const scenario = "scenarios:\n  - name: motion\n    type: motion\n    objects: [human]\n    area: [[-0.9,-0.9],[0.9,-0.9],[0.9,0.9],[-0.9,0.9]]\nobserve: { seconds: 0 }\n";
+  const empty = "spec \"site\" checks nothing on camera 'cam': no parameters, no scenarios and no presets";
+  const onlySkipped = "spec \"site\" checks nothing on camera 'cam': no parameters, no scenarios and only presets, which are skipped because the camera is not registered as PTZ: \"Gate\", \"Dock\"";
+  const cases = [
+    { label: "name only", ptz: false, yaml: "", reason: empty },
+    { label: "name only, PTZ camera", ptz: true, yaml: "", reason: empty },
+    { label: "empty sections and a window", ptz: false, yaml: "params: {}\npresets: {}\nscenarios: []\nobserve: { seconds: 5 }\n", reason: empty },
+    { label: "presets, not a PTZ camera", ptz: false, yaml: presets, reason: onlySkipped },
+    { label: "line break in the reference", ptz: false, yaml: "", ref: "work\ncopy/../site", reason: empty.replace("site", "work\\ncopy/../site") },
+    { label: "matching parameter", ptz: false, yaml: parameter, passed: true },
+    { label: "matching parameter and presets, not a PTZ camera", ptz: false, yaml: parameter + presets, passed: true, skipped: true },
+    { label: "stored presets, PTZ camera", ptz: true, yaml: presets, passed: true },
+    { label: "scenario the camera cannot run and presets, not a PTZ camera", ptz: false, yaml: scenario + presets, passed: false, skipped: true },
+  ];
+  const calls = [["commission_plan", null], ["commission_apply", false], ["commission_apply", true], ["commission_verify", null]] as const;
+  const expected = cases.flatMap(({ label, reason, passed, skipped }) => calls.map(([tool, approve]) => {
+    if (reason) return [label, tool, approve, true, "DENIED: " + reason, [["deny", reason]], false, false,
+      "absent", "absent", [], ["specs"], [0, []], "absent", []];
+    const signs = approve === true || tool === "commission_verify";
+    return [label, tool, approve, false, null, null, true, approve === true,
+      skipped ? ["Gate", "Dock"] : "absent", signs ? passed : "absent",
+      skipped && approve ? ['Presets skipped (the camera is not registered as PTZ): "Gate", "Dock"'] : [],
+      signs ? ["handoff", "specs"] : ["specs"], [signs ? 1 : 0, []], signs ? true : "absent", []];
+  }));
+
+  const observed = [];
+  for (const { label, ptz, yaml, ref } of cases) for (const [tool, approve] of calls) {
+    const h = harness({ ptz, aoaInstalled: false });
+    h.presets.set("Gate", { pan: 10, tilt: -5, zoom: 100 });
+    h.presets.set("Dock", { pan: 20, tilt: -5, zoom: 100 });
+    writeFileSync(join(h.root, "specs/site.yaml"), "spec: camspec/0.1\nname: site\n" + yaml);
+    const spies = (["vapix", "vapixPost", "configParams", "observeEvents", "snapshot", "clockCheck"] as const).map(name => spyOn(h.deps, name));
+    try {
+      const reply = await h.handlers[tool]!({ camera: "cam", spec: ref ?? "site", ...(approve === null ? {} : { approve }) });
+      const text = reply.content[0]!.text;
+      const refusal = text.startsWith("DENIED: ") ? text : null;
+      const out = refusal ? {} : JSON.parse(text);
+      const entries = readdirSync(h.root).sort();
+      const { count, bad } = verifyHandoffs(h.root, h.publicKey);
+      const dir = join(h.root, "handoff");
+      const files = entries.includes("handoff") ? readdirSync(dir).filter(file => file.endsWith(".json")).map(file => join(dir, file)) : [];
+      const bodies = files.map(file => {
+        const { sig, ...body } = JSON.parse(readFileSync(file, "utf8"));
+        return JSON.stringify(body);
+      });
+      observed.push([label, tool, approve, "isError" in reply && reply.isError === true, refusal,
+        refusal ? h.receipts.map(r => [r.decision, r.detail]) : null, spies.some(spy => spy.mock.calls.length > 0), h.confirms.length > 0,
+        "skipped_presets" in out ? out.skipped_presets : "absent", "passed" in out ? out.passed : "absent",
+        h.confirms.flatMap(c => c.message.split("\n").filter(line => line.startsWith("Presets skipped"))),
+        entries, [count, bad], "handoff" in out ? files.length === 1 && out.handoff === files[0] : "absent",
+        ["Gate", "Dock", "skipped_presets"].filter(word => bodies.some(body => body.includes(word)))]);
+    } finally { for (const spy of spies) spy.mockRestore(); }
+  }
+  expect(observed).toEqual(expected);
 }, 30000);

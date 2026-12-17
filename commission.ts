@@ -470,7 +470,14 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
     const loaded = readCommissionSpec(d.root, ref);
     const reason = validateParams(loaded.spec);
     if (reason) throw new Error(`DENIED: ${reason}`);
-    if (approve && d.cameras[camera]!.ptz && loaded.spec.presets.length && !ptzGranted(d.policy[d.agent]!.ptz)) throw new Error("DENIED: agent has no ptz grant");
+    const ptz = d.cameras[camera]!.ptz;
+    const presets = ptz ? loaded.spec.presets : [];
+    const skippedPresets = ptz ? [] : loaded.spec.presets.map((preset) => preset.name);
+    if (!Object.keys(loaded.spec.params).length && !loaded.spec.scenarios.length && !presets.length) {
+      const why = skippedPresets.length ? `only presets, which are skipped because the camera is not registered as PTZ: ${skippedPresets.map(quoted).join(", ")}` : "no presets";
+      throw new Error(`DENIED: spec ${quoted(ref)} checks nothing on camera '${camera}': no parameters, no scenarios and ${why}`);
+    }
+    if (approve && presets.length && !ptzGranted(d.policy[d.agent]!.ptz)) throw new Error("DENIED: agent has no ptz grant");
     const cameraMeta = await meta(tool, camera);
     if (loaded.spec.applies_to && !loaded.spec.applies_to.models.includes(cameraMeta.model)) throw new ModelMismatchError(cameraMeta.model);
     const groups = [...new Set(Object.keys(loaded.spec.params).map((param) => param.split(".")[0]!))];
@@ -479,7 +486,6 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
     const plan = Object.entries(loaded.spec.params).filter(([param, desired]) => live.params[param] !== desired).map(([param, desired]) => ({ param, current: live.params[param] ?? null, desired }));
     const aoa = await loadAoa(tool, camera, loaded.spec.scenarios);
     const replayed = tracks === undefined ? null : await replayTracks(tool, camera, loaded, tracks);
-    const presets = d.cameras[camera]!.ptz ? loaded.spec.presets : [];
     let presetsToSave = presets;
     // Maintainer ruling 2026-12-05: a target outside the limits, or a name already stored at another position, is
     // refused before the person is asked; a name already stored at the spec position is left alone.
@@ -500,7 +506,7 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
         return !records.length;
       });
     }
-    return { ...loaded, cameraMeta, plan, presets, presetsToSave, aoa, replay: replayed };
+    return { ...loaded, cameraMeta, plan, presets, skippedPresets, presetsToSave, aoa, replay: replayed };
   };
   const checkParams = async (tool: string, camera: string, spec: Spec, force = false): Promise<Failure[]> => {
     const groups = [...new Set(Object.keys(spec.params).map((param) => param.split(".")[0]!))];
@@ -742,6 +748,7 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
     }
     const alreadyStored = p.presets.filter((preset) => !p.presetsToSave.includes(preset));
     if (alreadyStored.length) lines.push(`Presets already stored at the spec position (not moved): ${alreadyStored.map((preset) => `${t(preset.name)} (spec pan ${preset.pan}, tilt ${preset.tilt}, zoom ${preset.zoom})`).join(", ")}`);
+    if (p.skippedPresets.length) lines.push(`Presets skipped (the camera is not registered as PTZ): ${p.skippedPresets.map(t).join(", ")}`);
     if (p.aoa.plan.length) {
       lines.push("Analytics scenarios to deploy (replaces the camera's AOA configuration with these merged in):");
       for (const item of p.aoa.plan) {
@@ -766,7 +773,8 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
     lines.push("If verification fails, the server attempts to roll back parameter and scenario changes; preset moves and saved presets are not rolled back.");
     return lines.join("\n");
   };
-  const planOutput = (prepared: Awaited<ReturnType<typeof prepare>>) => ({ diff: prepared.plan, presets: prepared.presets, scenarios: prepared.aoa.plan, warnings: prepared.aoa.warning ? [prepared.aoa.warning] : [], ...(prepared.replay ? { replay: prepared.replay } : {}) });
+  const skippedOutput = (names: string[]) => names.length ? { skipped_presets: names } : {};
+  const planOutput = (prepared: Awaited<ReturnType<typeof prepare>>) => ({ diff: prepared.plan, presets: prepared.presets, ...skippedOutput(prepared.skippedPresets), scenarios: prepared.aoa.plan, warnings: prepared.aoa.warning ? [prepared.aoa.warning] : [], ...(prepared.replay ? { replay: prepared.replay } : {}) });
 
   server.tool("commission_plan", "Plan a camspec against live VAPIX parameters without writes",
     { camera: cameraId, spec: specRef, tracks: tracksRef.optional() }, TOOL_HINTS.commission_plan, async ({ camera, spec: ref, tracks }) => {
@@ -918,7 +926,7 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
         rollback = { performed: rollbackSent, verified: applied.some((a) => !("preset" in a)) ? restored : null };
       }
       const { file } = await finish("commission_apply", params, started, firstSeq, p, applied, checked.verify, rollback, checked.scenarios, observation, notes, location);
-      const out = { ...verifyOutput(checked.verify), rolled_back: rollback?.performed ?? false, rollback_verified: rollback?.verified ?? null, scenarios: scenarioOutput(checked.scenarios), observation: observationOutput(observation), handoff: file };
+      const out = { ...verifyOutput(checked.verify), rolled_back: rollback?.performed ?? false, rollback_verified: rollback?.verified ?? null, ...skippedOutput(p.skippedPresets), scenarios: scenarioOutput(checked.scenarios), observation: observationOutput(observation), handoff: file };
       return { content: [{ type: "text", text: jsonOutput(out) }] };
     } catch (e) { return error("commission_apply", params, e); } finally { release?.(); }
   });
@@ -934,7 +942,7 @@ export function registerCommission(server: McpServer, d: CommissionDeps) {
       const p = await prepare("commission_verify", camera, ref);
       const checked = await check("commission_verify", camera, p);
       const { file, scene_changes } = await finish("commission_verify", params, started, firstSeq, p, [], checked.verify, null, checked.scenarios, null, notes, location);
-      return { content: [{ type: "text", text: jsonOutput({ ...verifyOutput(checked.verify), scenarios: scenarioOutput(checked.scenarios), observation: null, handoff: file, scene_changes }) }] };
+      return { content: [{ type: "text", text: jsonOutput({ ...verifyOutput(checked.verify), ...skippedOutput(p.skippedPresets), scenarios: scenarioOutput(checked.scenarios), observation: null, handoff: file, scene_changes }) }] };
     } catch (e) { return error("commission_verify", params, e); }
   });
 }

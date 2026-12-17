@@ -167,7 +167,7 @@ camera reported moving or unknown, or the status could not be read.
    with the spec; it does not recall the preset, so it does not show where the
    camera ends up. A failed `preset:<name>` is real (some AXIS firmware
    acknowledges a preset save without keeping it, and a save stores wherever
-   the head is at that moment). Presets are skipped on a non-PTZ camera.
+   the head is at that moment). Presets are skipped on a non-PTZ camera, and the reply names them in `skipped_presets`. If the spec leaves nothing to check on the camera, plan, apply and verify return `DENIED:` and sign no handoff.
 
 **Clock (VAPIX)**
 `clock_check` reads the camera's clock offset against this host and the
