@@ -6,6 +6,7 @@ import { basename, dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
+import { escapeInvisible } from "./device-text";
 
 function physicalDir(dir: string): string {
   // The filesystem follows a symlink before `..`; resolve() and Bun's realpathSync
@@ -89,6 +90,10 @@ const changesSection = () => {
 <p>Previous reference frame: ${frame ? `${esc(frame.file)} ${esc(frame.sha256)}` : "unavailable"}</p>`;
 };
 
+// Nobody checked these notes, so quote them as on the approval form in the document the customer signs. The browser repeats the table header on every printed page of notes.
+const notes = h.notes === undefined ? "not recorded in this handoff"
+  : h.notes === null || h.notes === "" ? "none" : esc(escapeInvisible(JSON.stringify(h.notes)));
+
 const html = `<!doctype html><meta charset="utf-8"><title>Handoff ${esc(h.camera.id)}</title>
 <style>
 body{font:11pt/1.45 -apple-system,Inter,system-ui,sans-serif;color:#111;margin:0;padding:32px 40px}
@@ -97,6 +102,7 @@ h1{font-size:20pt;margin:0 0 2px}h2{font-size:11pt;margin:22px 0 6px;text-transf
 table{border-collapse:collapse;width:100%;font-size:9.5pt}th,td{border-bottom:1px solid #ddd;padding:5px 8px;text-align:left;vertical-align:top}th{background:#f4f4f4;font-weight:600}
 code,.mono{font-family:"JetBrains Mono",Menlo,monospace;font-size:8.5pt;word-break:break-all}.muted{color:#777}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:4px 24px}.sig{margin-top:40px;display:grid;grid-template-columns:1fr 1fr;gap:40px}.sig div{border-top:1px solid #111;padding-top:6px;font-size:9pt}
+.notes{margin-top:22px}.notes td{white-space:break-spaces;overflow-wrap:anywhere}
 </style>
 <h1>Camera commissioning handoff <span class="badge">${status}</span></h1>
 <p class="muted">PASS/FAIL covers camspec conformance only. Clock and scene observations are not part of it and do not establish time accuracy or physical location.</p>
@@ -111,6 +117,7 @@ ${changesSection()}
 ${h.rollback ? `<p>Rollback performed: <b>${esc(h.rollback.performed)}</b> · rollback verified: <b>${esc(h.rollback.verified ?? "not applicable")}</b></p>` : ""}
 ${h.scenarios ? `<h2>Analytics scenarios</h2>${rows(h.scenarios.map((s: any) => ({ ...s, readback_diff: (s.readback_diff ?? []).length })), ["name", "id", "type", "deployed", "readback_diff"])}` : ""}
 ${h.observation ? `<h2>Observation window (${esc(h.observation.window_seconds)}s)</h2>${rows(fired, ["name", "count", "first", "last"])}${(h.observation.warnings ?? []).map((w: string) => `<p class="muted">⚠ ${esc(w)}</p>`).join("")}` : ""}
+<table class="notes"><thead><tr><th>Notes (entered by the installer or agent, not verified)</th></tr></thead><tr><td>${notes}</td></tr></table>
 <h2>Provenance</h2>
 <div class="mono">spec sha256 ${esc(h.spec.sha256)}<br>policy sha256 ${esc(h.policy_sha256)}<br>receipts seq ${esc(h.receipts.first_seq)}–${esc(h.receipts.last_seq)} · chain head ${esc(h.receipts.chain_head_hash)}<br>handoff signature (ed25519) ${esc(h.sig)}</div>
 <p class="muted">Verify: <code>bun index.ts --verify</code> in the onvif-mcp checkout that produced this artifact.</p>

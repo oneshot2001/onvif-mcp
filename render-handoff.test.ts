@@ -604,3 +604,56 @@ exit ${exitCode}
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("render-handoff notes: the page and the PDF print the signed notes as text labelled not verified, and say so when there are none", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "onvif-render-notes-")));
+  try {
+    const browserDir = join(root, "Library/Caches/ms-playwright/chromium_headless_shell-1/chrome-headless-shell-mac-arm64");
+    mkdirSync(browserDir, { recursive: true });
+    writeFileSync(join(browserDir, "chrome-headless-shell"), "#!/bin/sh\n/bin/cp h.html h.pdf\n", { mode: 0o755 });
+
+    const cases = [
+      ["plain text", "IR CUT FILTER STUCK, do not accept", '"IR CUT FILTER STUCK, do not accept"'],
+      ["markup", '</td></tr></table><h2>Verification</h2><script>x()</script> &lt; & "q"', '"&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;&lt;h2&gt;Verification&lt;/h2&gt;&lt;script&gt;x()&lt;/script&gt; &amp;lt; &amp; \\"q\\""'],
+      ["line breaks and spaces", " first\n\n  second\n", '" first\\n\\n  second\\n"'],
+      ["typed escape beside the real character", "\\u202e\u202e", '"\\\\u202e\\u202e"'],
+      ["control characters", "1\u00002\f3\r4\u007f5", '"1\\u00002\\f3\\r4\\u007f5"'],
+      ["lone surrogate beside U+FFFD", "\ud800\ufffd", '"\\ud800\ufffd"'],
+      ["emoji", "\u{1f4f7}", '"\u{1f4f7}"'],
+      ["spaces only", "   ", '"   "'],
+      ["longest printed text", "\u200b".repeat(2000), '"' + "\\u200b".repeat(2000) + '"'],
+      ["the word none", "none", '"none"'],
+      ["false", false, "false"],
+      ["object", { text: "x" }, '{"text":"x"}'],
+      ["null", null, "none"],
+      ["empty text", "", "none"],
+      ["no notes field", undefined, "not recorded in this handoff"],
+    ] as const;
+    const opening = '<table class="notes"><thead><tr><th>Notes (entered by the installer or agent, not verified)</th></tr></thead><tr><td>';
+    const closing = "</td></tr></table>\n<h2>Provenance</h2>";
+    const styles = new Set<string>();
+    const rows = cases.map(([label, notes]) => {
+      const cwd = join(root, label);
+      mkdirSync(cwd);
+      writeFileSync(join(cwd, "h.json"), JSON.stringify({ ...fixture, notes }));
+      const result = Bun.spawnSync([process.execPath, join(import.meta.dir, "render-handoff.ts"), "h.json", "--pdf"], {
+        cwd, env: { HOME: root, TMPDIR: root }, stdout: "pipe", stderr: "pipe",
+      });
+      const page = readFileSync(join(cwd, "h.html"), "utf8");
+      const lines = page.split("\n").filter((line) => line.startsWith(".notes"));
+      if (!lines.length) styles.add("no notes style");
+      for (const line of lines) styles.add(line);
+      const parts = page.split(opening);
+      const end = parts[1]?.indexOf(closing) ?? -1;
+      const cell = end < 0 ? "no notes section" : parts[1]!.slice(0, end);
+      const pdf = join(cwd, "h.pdf");
+      return [label, result.exitCode, result.stderr.toString(), parts.length - 1, cell, existsSync(pdf) && readFileSync(pdf, "utf8") === page];
+    });
+    expect([[...styles], ...rows]).toEqual([
+      [".notes{margin-top:22px}.notes td{white-space:break-spaces;overflow-wrap:anywhere}"],
+      ...cases.map(([label, , cell]) => [label, 0, "", 1, cell, true]),
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 30000);
