@@ -90,6 +90,23 @@ Camera ids must start with a letter and use only letters, digits, `.`, `_` or `-
 
 The `policy.json` file is checked once at startup, and a wrong-typed value in any agent's grant stops the server with one line naming the agent and the field. Required keys are checked too, so a `ptz` grant without `maxStep`, a `config` grant without `groups`, or `null` in place of a grant stops the server even when that grant is never used, and a gateway restarted with such a file stays down until the file is corrected. An agent granted `ptz_move`, `ptz_preset`, `config_remediate` or `commission_apply` must also name `rate.actuationPerMin`, or the server does not start (a missing actuation rate would otherwise mean no limit). A missing `snapshotPerMin` still means no snapshot limit.
 
+Print what the two files grant each agent, for a person at a shell. The flags take a proposed policy before it is deployed:
+
+```
+bun --no-install grant-report.ts [--policy <file>] [--cameras <file>]                              every agent
+bun --no-install grant-report.ts [--policy <file>] [--cameras <file>] <agent> <tool> [<camera>]    one question
+```
+
+- `granted`: the two files permit the operation with no prerequisite. Argument limits and budgets still apply.
+- `conditional`: the two files permit it subject to a named prerequisite: a baseline on file (or none on file), or a confirmation form accepted through the client.
+- `not_granted`: the two files rule the operation out for every argument the tool's schema accepts.
+
+Every report ends with these two lines:
+
+> Not evaluated: server startup and which identity is active; the deployed files; budget left in this minute (budgets are in-memory 60-second windows, one per server process, shared across cameras, reset on restart); credentials and gateway authorization; the actual arguments, baselines, specs and tracks; the confirmation; cancellation and concurrent changes; camera state and replies; transport, signing and storage. A grant does not guarantee dispatch, execution, verification or a receipt.
+>
+> The sha256 above equals policy_sha256 in a JSONL chain receipt signed by this server version after it started from the same bytes. That covers the policy file only.
+
 Register with an MCP client (Claude Code shown):
 
 ```bash

@@ -2,9 +2,10 @@ import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { grantReport, type Row, type Variant } from "./grant-report";
 import { SERVER_INSTRUCTIONS } from "./server-instructions";
 import { ElicitRequestSchema, type ElicitRequest, type ElicitResult } from "@modelcontextprotocol/sdk/types.js";
 
@@ -75,7 +76,8 @@ afterEach(async () => {
   }
 });
 
-async function startServer(agent: string | undefined, curlExit = 7, cameraOverrides: Record<string, Record<string, unknown>> = {}, elicit: Elicit | null = typeCameraId) {
+// fixture: agents merged into the policy and camera ids added to the inventory, for the grant report agreement tests.
+async function startServer(agent: string | undefined, curlExit = 7, cameraOverrides: Record<string, Record<string, unknown>> = {}, elicit: Elicit | null = typeCameraId, fixture: { agents?: Record<string, unknown>; cameras?: string[] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "onvif-server-e2e-"));
   const asked: string[] = [];
   const client = confirmingClient("server-e2e", elicit, asked);
@@ -96,7 +98,7 @@ async function startServer(agent: string | undefined, curlExit = 7, cameraOverri
   });
   symlinkSync(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "dir");
   writeFileSync(join(root, "cameras.json"), JSON.stringify(Object.fromEntries(
-    ["lobby", "gate", "dome", "hall"].map((id) => [id, {
+    ["lobby", "gate", "dome", "hall", ...(fixture.cameras ?? [])].map((id) => [id, {
       base: `http://${id}.invalid`, user: "standin", credKey: "standin-camera",
       protocol: id === "hall" ? "onvif" : "vapix", ptz: id === "dome",
       ...cameraOverrides[id],
@@ -112,6 +114,7 @@ async function startServer(agent: string | undefined, curlExit = 7, cameraOverri
     configurer: { tools: ["config_baseline", "config_drift", "config_remediate", "commission_plan", "commission_apply", "commission_verify"], cameras: ["lobby"], config: { groups: ["Image"], remediate: true }, rate: { actuationPerMin: 1000 } },
     budgeted: { tools: ["commission_apply", "commission_verify", "get_snapshot", "ptz_move"], cameras: ["lobby", "dome"], config: { groups: ["Image"], remediate: true }, ptz: { maxStep: 30, maxZoomStep: 5 }, rate: { actuationPerMin: 1, snapshotPerMin: 1 } },
     presetter: { tools: ["ptz_preset"], cameras: ["dome"], ptz: { maxStep: 30, maxZoomStep: 5 }, rate: { actuationPerMin: 1000 } },
+    ...fixture.agents,
   } }, null, 2) + "\n");
   writeFileSync(join(home, ".claude", "bin", "cred"), `#!/bin/sh\nprintf '%s\\n' '${password}'\n`, { mode: 0o755 });
   const hits = join(dir, "hits");
@@ -769,3 +772,155 @@ test("server e2e: an approved config_remediate reaches the camera only after the
     expect(details[1]![0]).toBe(wrote ? "allow" : "deny");
   }
 });
+
+// The grant report against the handlers. Each case names the report's label and rule for one call, then makes the
+// call and reads what the server did: receipt decisions in order, the last receipt's detail where one is written
+// here, camera requests sent and confirmation forms asked. This pins the decisions exercised here; it does not
+// promise that every future refusal fails it.
+type Agreement = {
+  name: string; variant: Variant; camera?: string; args?: Record<string, unknown>;
+  label: Row["label"]; rule: number; decisions: string[]; detail?: string; reply?: string; error: boolean; requests: number; forms: number;
+};
+async function agrees(server: Awaited<ReturnType<typeof startServer>>, agent: string, cases: Agreement[]) {
+  const report = grantReport(readFileSync(join(server.root, "policy.json")), readFileSync(join(server.root, "cameras.json"), "utf8"));
+  if ("problem" in report) throw new Error(report.problem);
+  const chain = () => existsSync(join(server.root, "receipts", "chain.jsonl")) ? server.chain() : [];
+  const requests = () => server.hits().split("\n").length - 1;
+  for (const c of cases) {
+    const row = report.row(agent, c.variant, c.camera)!;
+    const before = { receipts: chain().length, requests: requests(), forms: server.asked.length };
+    const tool = c.variant.split(" ")[0]!;
+    const result = await server.callRaw(tool, { ...(c.camera === undefined ? {} : { camera: c.camera }), ...(c.variant.endsWith("(approve)") ? { approve: true } : {}), ...c.args });
+    const receipts = chain().slice(before.receipts);
+    expect({
+      name: c.name, label: row.label, rule: row.rule, decisions: receipts.map((r) => r.decision), detail: c.detail === undefined ? undefined : receipts.at(-1)?.detail,
+      reply: c.reply === undefined ? undefined : server.texts.at(-1)!.includes(c.reply) ? c.reply : server.texts.at(-1),
+      error: result.isError === true, requests: requests() - before.requests, forms: server.asked.length - before.forms,
+    }).toEqual({ name: c.name, label: c.label, rule: c.rule, decisions: c.decisions, detail: c.detail, reply: c.reply, error: c.error, requests: c.requests, forms: c.forms });
+  }
+}
+
+test("server e2e: grant report agreement on a config and commissioning agent, where a conditional row is allowed, refused by its prerequisite, or stopped at the form", async () => {
+  const server = await startServer("configurer", 0, {}, () => ({ action: "decline" }));
+  mkdirSync(join(server.root, "baselines"));
+  writeFileSync(join(server.root, "baselines", "lobby.json"), JSON.stringify({ groups: ["Image", "Storage"], params: { "Image.X": "1", "Storage.X": "2" } }));
+  mkdirSync(join(server.root, "specs"));
+  writeFileSync(join(server.root, "specs", "agree.yaml"), 'spec: camspec/0.1\nname: agree\nparams:\n  Image.X: "1"\n');
+  writeFileSync(join(server.root, "specs", "agree-empty.yaml"), "spec: camspec/0.1\nname: agree-empty\nparams: {}\n");
+  const declined = "the person did not confirm (decline)";
+  await agrees(server, "configurer", [
+    { name: "a dry run on a granted parameter held in the baseline", variant: "config_remediate (dry run)", camera: "lobby", args: { param: "Image.X" },
+      label: "conditional", rule: 17, decisions: ["allow"], detail: "dry-run: would set Image.X: (missing) → 1", error: false, requests: 1, forms: 0 },
+    { name: "the approved call reaches the form and the person declines", variant: "config_remediate (approve)", camera: "lobby", args: { param: "Image.X" },
+      label: "conditional", rule: 18, decisions: ["allow", "deny"], detail: declined, error: true, requests: 1, forms: 1 },
+    { name: "a dry run on a baseline parameter outside the granted groups", variant: "config_remediate (dry run)", camera: "lobby", args: { param: "Storage.X" },
+      label: "conditional", rule: 17, decisions: ["deny"], detail: "param 'Storage.X' is outside allowed config groups", error: true, requests: 0, forms: 0 },
+    { name: "a baseline already on file and no rebaseline grant", variant: "config_baseline", camera: "lobby",
+      label: "conditional", rule: 15, decisions: ["deny"], detail: "baseline exists; agent 'configurer' has no rebaseline grant", error: true, requests: 0, forms: 0 },
+    { name: "a baseline that shares the Image group with the grant", variant: "config_drift", camera: "lobby",
+      label: "conditional", rule: 16, decisions: ["allow"], detail: "drift: 0 changed, 2 added, 1 removed", error: false, requests: 1, forms: 0 },
+    { name: "a plan", variant: "commission_plan", camera: "lobby", args: { spec: "agree" },
+      label: "granted", rule: 20, decisions: ["allow"], detail: "planned 1 params, 0 presets, and 0 scenarios", error: false, requests: 2, forms: 0 },
+    { name: "an apply dry run", variant: "commission_apply (dry run)", camera: "lobby", args: { spec: "agree", approve: false },
+      label: "granted", rule: 20, decisions: ["allow"], detail: "dry-run: planned 1 params, 0 presets, and 0 scenarios", error: false, requests: 2, forms: 0 },
+    { name: "an approved apply reaches the form and the person declines", variant: "commission_apply (approve)", camera: "lobby", args: { spec: "agree" },
+      label: "conditional", rule: 19, decisions: ["allow", "deny"], detail: declined, error: true, requests: 2, forms: 1 },
+    // Since the 2026-12-15 ruling a spec that checks nothing is refused before the form (the packet predates it).
+    { name: "an approved apply of a spec with no parameters", variant: "commission_apply (approve)", camera: "lobby", args: { spec: "agree-empty" },
+      label: "conditional", rule: 19, decisions: ["deny"], detail: `spec "agree-empty" checks nothing on camera 'lobby': no parameters, no scenarios and no presets`, error: true, requests: 0, forms: 0 },
+    { name: "a verify runs, then writes its receipt and its handoff", variant: "commission_verify", camera: "lobby", args: { spec: "agree" },
+      label: "granted", rule: 20, decisions: ["allow", "allow"], error: false, requests: 6, forms: 0 },
+  ]);
+  // The grant covers running the check, not its result: the stand-in camera does not hold the spec's value.
+  const [verified, handoff] = server.chain().slice(-2).map((r) => r.detail as string);
+  expect([verified, handoff]).toEqual(["verification FAILED", expect.stringMatching(/^handoff lobby-\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\.json$/)]);
+  const artifact = JSON.parse(readFileSync(join(server.root, "handoff", handoff!.slice("handoff ".length)), "utf8"));
+  expect([artifact.artifact, artifact.spec.name, artifact.verify.passed]).toEqual(["camspec-handoff/0.1", "agree", false]);
+}, 60_000);
+
+test("server e2e: grant report agreement on what the two files rule out, each a deny with no camera request and no form", async () => {
+  const fixture = { agents: {
+    zero: { tools: ["get_snapshot", "clock_check", "ptz_move", "ptz_preset", "config_drift"], cameras: ["lobby", "dome"], rate: { actuationPerMin: 0, snapshotPerMin: 0 } },
+    oddrate: { tools: ["get_snapshot", "config_baseline", "config_drift", "config_remediate"], cameras: ["lobby"], config: { groups: [], remediate: true }, rate: { actuationPerMin: 5, snapshotPerMin: 5, perHour: 1 } },
+  } };
+  const none = { label: "not_granted" as const, decisions: ["deny"], error: true, requests: 0, forms: 0 };
+  await agrees(await startServer("ghost", 0, {}, typeCameraId, fixture), "ghost", [
+    { name: "an agent the policy does not name", variant: "get_receipts", args: { n: 5 }, ...none, rule: 1, detail: "agent 'ghost' not in policy (fail closed)" },
+  ]);
+  await agrees(await startServer("zero", 0, {}, typeCameraId, fixture), "zero", [
+    { name: "a tool outside the agent's tools", variant: "list_cameras", ...none, rule: 2, detail: "tool 'list_cameras' not allowlisted for agent 'zero'" },
+    { name: "a camera outside the agent's cameras", variant: "clock_check", camera: "gate", ...none, rule: 3, detail: "camera 'gate' not allowlisted for agent 'zero'" },
+    { name: "a move on a fixed camera", variant: "ptz_move", camera: "lobby", ...none, rule: 5, detail: "camera 'lobby' is not PTZ" },
+    { name: "a zero move without a ptz grant", variant: "ptz_move", camera: "dome", ...none, rule: 6, detail: "agent has no ptz grant" },
+    { name: "a preset without a ptz grant", variant: "ptz_preset", camera: "dome", args: { preset: "Home" }, ...none, rule: 7, detail: "agent has no ptz grant" },
+    { name: "a config tool without a config grant", variant: "config_drift", camera: "lobby", ...none, rule: 9, detail: "agent 'zero' has no config grant" },
+    { name: "a snapshot on a budget of zero", variant: "get_snapshot", camera: "lobby", ...none, rule: 12, detail: "rate limit: 0/min for snapshot" },
+  ]);
+  await agrees(await startServer("oddrate", 0, {}, typeCameraId, fixture), "oddrate", [
+    { name: "a snapshot under an unknown rate key", variant: "get_snapshot", camera: "lobby", ...none, rule: 11, detail: "rate limit: policy rate has an unknown key" },
+    { name: "an approved write under an unknown rate key", variant: "config_remediate (approve)", camera: "lobby", args: { param: "Image.X" }, ...none, rule: 11, detail: "rate limit: policy rate has an unknown key" },
+    { name: "a baseline with no groups granted", variant: "config_baseline", camera: "lobby", ...none, rule: 13, detail: "no config groups are granted for baselining" },
+    { name: "a dry run with no groups granted", variant: "config_remediate (dry run)", camera: "lobby", args: { param: "Image.X" }, ...none, rule: 13, detail: "param 'Image.X' is outside allowed config groups" },
+    // The one row whose handler does not deny: with no baseline on file it records an allow that compares nothing.
+    { name: "a drift check with no groups granted and no baseline", variant: "config_drift", camera: "lobby",
+      label: "not_granted", rule: 13, decisions: ["allow"], detail: "no baseline", error: false, requests: 0, forms: 0 },
+  ]);
+}, 60_000);
+
+test("server e2e: grant report agreement on a PTZ agent: one allowed call per remaining handler, a camera id the schema rejects, and the refusals that need a ptz or config grant to reach, rule 21 among them", async () => {
+  const long = "L" + "a".repeat(64);
+  const server = await startServer("ranger", 0, { odd: { ptz: true, protocol: "rtsp" } }, typeCameraId, { cameras: ["odd", long], agents: {
+    ranger: { tools: ["list_cameras", "clock_check", "get_snapshot", "ptz_preset", "ptz_move", "get_receipts", "config_baseline", "config_remediate", "commission_apply"],
+      cameras: ["lobby", "dome", "odd", long], ptz: { maxStep: 30, maxZoomStep: 5 }, rate: { actuationPerMin: 1000 }, config: { groups: ["Time"], rebaseline: true } },
+  } });
+  mkdirSync(join(server.root, "baselines"));
+  writeFileSync(join(server.root, "baselines", "lobby.json"), JSON.stringify({ groups: ["Time"], params: { "Time.Replaced": "1" } }));
+  mkdirSync(join(server.root, "specs"));
+  writeFileSync(join(server.root, "specs", "presets-only.yaml"), "spec: camspec/0.1\nname: presets-only\npresets:\n  Home: { pan: 0, tilt: 0, zoom: 1 }\n");
+  const yes = { label: "granted" as const, rule: 20, decisions: ["allow"], error: false, forms: 0 };
+  const none = { label: "not_granted" as const, decisions: ["deny"], error: true, requests: 0, forms: 0 };
+  await agrees(server, "ranger", [
+    { name: "device information for each of the agent's four cameras", variant: "list_cameras", ...yes, detail: "returned 4 cameras", requests: 4 },
+    { name: "a clock read", variant: "clock_check", camera: "lobby", ...yes, requests: 2 },
+    { name: "a snapshot with no snapshot limit", variant: "get_snapshot", camera: "lobby", ...yes, requests: 2 },
+    { name: "a preset recall", variant: "ptz_preset", camera: "dome", args: { preset: "Home" }, ...yes, detail: "preset recalled (vapix)", requests: 4 },
+    { name: "a move inside the bound", variant: "ptz_move", camera: "dome", args: { pan: 1 }, ...yes, requests: 3 },
+    { name: "a baseline replaced under a rebaseline grant", variant: "config_baseline", camera: "lobby", ...yes, detail: "baselined 2 params", requests: 1 },
+    { name: "a 65-character camera id the tool schema rejects before the handler", variant: "clock_check", camera: long,
+      label: "not_granted", rule: 4, decisions: [], reply: "Input validation error: Invalid arguments for tool clock_check", error: true, requests: 0, forms: 0 },
+    { name: "a preset on a protocol with no recall", variant: "ptz_preset", camera: "odd", args: { preset: "Home" }, ...none, rule: 8, detail: "preset recall implemented for vapix and onvif protocols only" },
+    { name: "an approved remediation without the remediation grant", variant: "config_remediate (approve)", camera: "lobby", args: { param: "Time.X" }, ...none, rule: 10, detail: "agent 'ranger' has no config remediation grant" },
+    { name: "an approved apply without the remediation grant", variant: "commission_apply (approve)", camera: "lobby", args: { spec: "agree" }, ...none, rule: 10, detail: "agent 'ranger' has no config remediation grant" },
+    { name: "a dry run when every granted group is hard-denied", variant: "config_remediate (dry run)", camera: "lobby", args: { param: "Time.X" }, ...none, rule: 14, detail: "param 'Time.X' is hard-denied" },
+    // Rule 21: every granted group is hard-denied, there is no scenario grant, and a fixed camera skips presets.
+    { name: "a dry run of a presets-only spec on a fixed camera", variant: "commission_apply (dry run)", camera: "lobby", args: { spec: "presets-only", approve: false }, ...none, rule: 21,
+      detail: `spec "presets-only" checks nothing on camera 'lobby': no parameters, no scenarios and only presets, which are skipped because the camera is not registered as PTZ: "Home"` },
+    { name: "the agent's own receipts", variant: "get_receipts", args: { n: 100 }, ...yes, detail: "returned 11", requests: 0 },
+  ]);
+  const replaced = JSON.parse(readFileSync(join(server.root, "baselines", "lobby.json"), "utf8"));
+  expect([replaced.camera, replaced.groups, replaced.params]).toEqual(["lobby", ["Time"], { "Brand.ProdShortName": "AXIS STANDIN", "Properties.PTZ.PTZ": "no" }]);
+}, 60_000);
+
+test("server e2e: the grant report command reads the two files and nothing leaves: no credential helper run, no camera request, no change under the root", async () => {
+  const server = await startServer("viewer", 0);
+  const dir = join(server.root, "..");
+  const credCalls = join(dir, "cred-calls");
+  writeFileSync(join(dir, "home", ".claude", "bin", "cred"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${credCalls.replace(/'/g, "'\\''")}'\nprintf '%s\\n' '${password}'\n`);
+  const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+  // Names and contents under the root, symlinks recorded by target and not followed.
+  function snapshot(relative = ""): string[] {
+    return readdirSync(join(server.root, relative), { withFileTypes: true }).flatMap((entry) => {
+      const name = join(relative, entry.name);
+      if (entry.isSymbolicLink()) return [`${name} -> ${readlinkSync(join(server.root, name))}`];
+      if (entry.isDirectory()) return [`${name}/`, ...snapshot(name)];
+      return [`${name} ${sha256(readFileSync(join(server.root, name)))}`];
+    }).sort();
+  }
+  const before = { files: snapshot(), hits: server.hits() };
+  expect(before.files).toContain(`policy.json ${sha256(readFileSync(join(server.root, "policy.json")))}`);
+  const run = Bun.spawnSync([process.execPath, "--no-install", "grant-report.ts"], { cwd: server.root, env: server.env });
+  const lines = run.stdout.toString().split("\n");
+  expect([run.exitCode, run.stderr.toString(), lines[1]]).toEqual([0, "", `policy.json sha256: ${sha256(readFileSync(join(server.root, "policy.json")))}`]);
+  expect(lines).toContain("  granted      ptz_move                    dome  no confirmation form");
+  expect({ files: snapshot(), hits: server.hits(), credentialHelperRuns: existsSync(credCalls) }).toEqual({ ...before, credentialHelperRuns: false });
+}, 60_000);

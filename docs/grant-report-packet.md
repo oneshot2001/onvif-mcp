@@ -1,6 +1,6 @@
 # Packet: offline grant report (2026-12-13)
 
-Status: filed 2026-12-13, not built. A daytime build, not night-loop input (BACKLOG.md, Blocked / needs Matthew: Feature grant report). Read against `6de6334`; `main` at filing differs from it only in `AGENTS.md` and `BACKLOG.md`. Reviewed three times as a spec by GPT-6.3 Astra: r1 DO NOT SHIP (3 blockers, 11 should-fix; Claude reproduced the blockers), r2 DO NOT SHIP (no blocker, no wrong label in rules 1–20; 9 should-fix on wording and tests), r3 SHIP with two nits, both applied here. Every finding is taken except one, listed under Open calls.
+Status: built 2026-12-17 on Matthew's go, with the seven open calls ruled as written (see Built 2026-12-17 below). Filed 2026-12-13 as a daytime build, not night-loop input (BACKLOG.md, Blocked / needs Matthew: Feature grant report). Read against `6de6334`; `main` at filing differs from it only in `AGENTS.md` and `BACKLOG.md`. Reviewed three times as a spec by GPT-6.3 Astra: r1 DO NOT SHIP (3 blockers, 11 should-fix; Claude reproduced the blockers), r2 DO NOT SHIP (no blocker, no wrong label in rules 1–20; 9 should-fix on wording and tests), r3 SHIP with two nits, both applied here. Every finding is taken except one, listed under Open calls.
 
 ## Why
 The person who approves agent access has to read `policy.json` and twelve handlers to learn what an agent may do. Nothing prints it. Access control has had this tool for years: a troubleshooter that says why a cardholder can or cannot open a door.
@@ -70,6 +70,7 @@ Rules, first match wins. Membership tests use own properties. The report prints 
 | 18 | `config_remediate (approve)` | otherwise | `conditional`: rule 17, and rule 19 before a change |
 | 19 | `commission_apply (approve)` | otherwise | `conditional`: before a camera write the server requires an MCP form acceptance naming this camera, then a recheck under the camera lock. The client supplies the answer; the server cannot establish that a person saw the form |
 | 20 | everything else | otherwise | `granted` |
+| 21 | the four `commission_*` variants; checked before rules 19 and 20 (added at the build, see Built 2026-12-17) | no granted group `g` has `hardDenied(g, …)` false and `g.isWellFormed()` true, `config.aoa` is not true, and the camera entry's `ptz` is falsy or, for `commission_apply (approve)`, `ptzGranted(agent.ptz)` is false | `not_granted`: no spec can pass: no granted group can supply a parameter, scenarios need `config.aoa` and presets need a PTZ camera (on a PTZ camera, a ptz grant); a spec that checks nothing is refused |
 
 Budgeted variants: `get_snapshot` draws on `snapshotPerMin`; `ptz_move`, `ptz_preset` and both `approve` variants draw on `actuationPerMin`. Neither dry run draws on a budget.
 
@@ -126,6 +127,7 @@ Under the `policy.json` section: the two command forms, the three labels in one 
 - Codex finding pass before the commit, as on every diff.
 
 ## Open calls (builder's choice stated; each is the maintainer's to overrule)
+Ruled 2026-12-17 (Matthew): all seven stand as written.
 1. **A standalone file, not `bun index.ts --grants`.** The startup tests slice `index.ts`, and a separate file cannot start the server by accident.
 2. **The report's own rule names, not the server's reason text.**
 3. **Exit 0 whenever rendering completes.** A negative answer is still an answer.
@@ -137,7 +139,16 @@ Under the `policy.json` section: the two command forms, the three labels in one 
 ## Deferred
 The agent-facing check, until three rulings exist: what the vault signs for a check, what a check may disclose, and a budget of its own for checks.
 
-## Not verified
+## Built 2026-12-17
+- As specified, at `b343c98` plus this change. Where the packet's line references have drifted since `6de6334`, the code at `b343c98` was followed.
+- One case in test 5 differs. Since Correctness RR-3 (ruled 2026-12-15, built 2026-12-17) an approved spec that checks nothing is refused before the form, so "an approved empty-parameter spec" is one `deny` with no camera request and no form, the actuation already drawn. The test expects that and adds a one-parameter spec whose approved apply reaches the form with a declining client (`[allow, deny]`).
+- Rule 21 is new, from the first finding pass on the build. Since RR-3 a spec that checks nothing is refused, so an agent whose granted groups are all hard-denied (or empty), with no `config.aoa`, on a camera where the call can use no preset, cannot pass any spec. Rules 1 to 20 labelled those commission rows `granted` or `conditional`; by the label definitions above they are `not_granted`. A spec parameter name has no length limit, so the test on the groups drops rule 14's `paramName` check; a spec is YAML, which cannot hold a name with an unpaired surrogate, so a group that is not well-formed Unicode supplies no spec parameter (it can still supply one to `config_remediate`, whose argument arrives as JSON). Plan, dry run and verify count a preset as a check on any PTZ camera; the approved apply also needs `ptzGranted`. The rule is the builder's, not one of the seven calls.
+- Builder's choices the packet left open: the ONVIF preset-name clause prints only on a row for a camera whose protocol is `onvif`; the config groups print once per agent, above its rows; in the full report a row's first item sits beside it and the rest go on indented lines below; `row` returns null for an agent whose name fails `unsafeAgentId`, and both renderings still print that agent's camera list and unregistered-tool notes above the unusable-identity line; a flag followed by another flag counts as valueless; the command checks the cameras file before it opens the policy file, as the server does.
+- Three tests go beyond the six listed: the limits printed for ten rows, the whole printed report for a small pair of files and four single questions, and a tools list a million names long.
+- The excerpt in section 4 and the digest in it are the filing-time prototype's, and `policy.json` has changed since. The digest the accept line under Constraints now means is `df4bcc615222d644b5a25686ed0c9023e565612c411c85e9e0f56c4b30a56831`.
+- Now run against the handlers: rules 1 to 3, 5 to 14 and 21 (test 5), rule 4 against the SDK's schema rejection, and the commissioning facts as far as test 5 reaches them (one approved apply reaching the form, a verify writing its receipt and then its handoff). Still by reading alone: gateway mode, so the rule 13 note on gateway signing rests on `vault-client.ts:6–15`.
+
+## Not verified (at filing, 2026-12-13)
 - Nothing was built. A scratch prototype of the r1 rules ran against the repository's files. Rules 4, 11–14 and 16–18 are new since r1; Claude reproduced their triggers against the real predicates (zero, negative and fractional budgets; a falsy camera entry passing startup; `ptzBound` and `ptzGranted` on zero and negative steps; `hardDenied` on seven group names) but ran no handler.
 - The commissioning facts in section 3 (handoff, reference frame, clock check, position read, one actuation per apply) rest on the review's reading of `commission.ts:649–699` and `:783–935` plus `server-e2e.test.ts:577`; Claude read `:649–662` and `:786` only.
 - Test 5's run time, and whether the harness needs new fixture agents, were not measured.
