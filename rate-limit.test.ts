@@ -201,15 +201,22 @@ test("limiter clock wiring: a forward wall-clock step does not refill the budget
   const lines = source.split("\n").filter((line) => line.startsWith("const limiter = "));
   expect(lines).toHaveLength(1);
 
+  const OriginalDate = globalThis.Date;
   const originalNow = Date.now;
   let wallTime = originalNow();
   try {
     Date.now = () => wallTime;
+    globalThis.Date = class extends OriginalDate {
+      constructor() {
+        super(wallTime);
+      }
+    } as DateConstructor;
     const limiter = new Function("makeLimiter", lines[0] + "\nreturn limiter;")(makeLimiter) as ReturnType<typeof makeLimiter>;
     expect(limiter.check("actuation", 1)).toBeNull();
     wallTime += 3_600_000;
     expect(limiter.check("actuation", 1)).toBe("rate limit: 1/min for actuation");
   } finally {
+    globalThis.Date = OriginalDate;
     Date.now = originalNow;
   }
 });
