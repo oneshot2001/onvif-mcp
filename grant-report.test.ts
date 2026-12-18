@@ -15,12 +15,15 @@ const everyTool = Object.keys(TOOL_HINTS);
 const writers = ["get_snapshot", "clock_check", "ptz_move", "ptz_preset", "config_remediate", "commission_apply", "commission_verify"];
 const agents = {
   full: { tools: everyTool, cameras: ["fixed", "dome", "hall", "odd", LONG], ptz: { maxStep: 30, maxZoomStep: 5 }, rate: { actuationPerMin: 6, snapshotPerMin: 30 }, config: { groups: ["Image", "Time"], remediate: true, aoa: true } },
-  plain: { tools: ["get_snapshot", "ptz_move", "ptz_preset", "config_drift"], cameras: ["dome"], rate: { actuationPerMin: 1 } },
+  plain: { tools: ["get_snapshot", "ptz_move", "ptz_preset", "config_drift", "commission_plan", "commission_verify"], cameras: ["dome"], rate: { actuationPerMin: 1 } },
   backward: { tools: ["ptz_move"], cameras: ["dome"], ptz: { maxStep: -1 }, rate: { actuationPerMin: 1 } },
   still: { tools: ["ptz_move", "ptz_preset"], cameras: ["dome"], ptz: { maxStep: 0 }, rate: { actuationPerMin: 0.5 } },
   noremediate: { tools: ["config_remediate", "commission_apply"], cameras: ["dome"], config: { groups: ["Image"] }, rate: { actuationPerMin: 1 } },
   badrate: { tools: writers, cameras: ["dome"], ptz: { maxStep: 30 }, config: { groups: ["Image"], remediate: true }, rate: { actuationPerMin: 5, snapshotPerMin: 5, perHour: 1 } },
   zero: { tools: writers, cameras: ["dome"], ptz: { maxStep: 30 }, config: { groups: ["Image"], remediate: true }, rate: { actuationPerMin: 0, snapshotPerMin: -1 } },
+  snapzero: { tools: ["get_snapshot", "ptz_move", "commission_verify"], cameras: ["dome"], ptz: { maxStep: 1 }, config: { groups: ["Image"] }, rate: { actuationPerMin: 3, snapshotPerMin: 0 } },
+  actzero: { tools: ["get_snapshot", "ptz_move", "ptz_preset", "config_remediate", "commission_apply"], cameras: ["dome"], ptz: { maxStep: 1 }, config: { groups: ["Image"], remediate: true }, rate: { actuationPerMin: 0, snapshotPerMin: 5 } },
+  noptz: { tools: ["commission_apply"], cameras: ["dome"], config: { groups: ["Image"], remediate: true }, rate: { actuationPerMin: 2 } },
   nogroups: { tools: ["config_baseline", "config_drift", "config_remediate", "commission_plan"], cameras: ["dome"], config: { groups: [], remediate: true }, rate: { actuationPerMin: 1 } },
   rebase: { tools: ["config_baseline", "commission_verify", "get_snapshot"], cameras: ["fixed"], config: { groups: ["Image"], rebaseline: true } },
   nocheck: { tools: ["commission_plan", "commission_apply", "commission_verify"], cameras: ["fixed", "dome"], config: { groups: ["Time"], remediate: true }, rate: { actuationPerMin: 1 } },
@@ -54,10 +57,11 @@ test("grant report: each rule 1 to 21 decides its row, an unknown agent and came
     ["plain", "ptz_move", "dome"], ["backward", "ptz_move", "dome"],
     ["plain", "ptz_preset", "dome"], ["still", "ptz_preset", "dome"],
     ["full", "ptz_preset", "odd"],
-    ["plain", "config_drift", "dome"],
+    ["plain", "config_drift", "dome"], ["plain", "commission_plan", "dome"], ["plain", "commission_verify", "dome"],
     ["noremediate", "config_remediate (approve)", "dome"], ["noremediate", "commission_apply (approve)", "dome"],
     ["badrate", "get_snapshot", "dome"], ["badrate", "ptz_move", "dome"], ["badrate", "ptz_preset", "dome"], ["badrate", "config_remediate (approve)", "dome"], ["badrate", "commission_apply (approve)", "dome"],
     ["zero", "get_snapshot", "dome"], ["zero", "ptz_move", "dome"], ["zero", "ptz_preset", "dome"], ["zero", "config_remediate (approve)", "dome"], ["zero", "commission_apply (approve)", "dome"],
+    ["snapzero", "get_snapshot", "dome"], ["actzero", "ptz_move", "dome"], ["actzero", "ptz_preset", "dome"], ["actzero", "config_remediate (approve)", "dome"], ["actzero", "commission_apply (approve)", "dome"],
     ["nogroups", "config_baseline", "dome"], ["nogroups", "config_drift", "dome"], ["nogroups", "config_remediate (dry run)", "dome"], ["nogroups", "config_remediate (approve)", "dome"],
     ["full", "config_baseline", "dome"],
     ["full", "config_drift", "dome"],
@@ -67,6 +71,7 @@ test("grant report: each rule 1 to 21 decides its row, an unknown agent and came
     ["full", "list_cameras"], ["full", "get_receipts"], ["full", "clock_check", "fixed"], ["full", "get_snapshot", "fixed"], ["full", "ptz_preset", "dome"], ["full", "ptz_preset", "hall"], ["full", "ptz_move", "dome"],
     ["still", "ptz_move", "dome"], ["rebase", "config_baseline", "fixed"], ["full", "commission_plan", "dome"], ["nogroups", "commission_plan", "dome"], ["full", "commission_apply (dry run)", "dome"], ["zero", "commission_apply (dry run)", "dome"],
     ["full", "commission_verify", "dome"], ["badrate", "commission_verify", "dome"], ["badrate", "clock_check", "dome"],
+    ["snapzero", "ptz_move", "dome"], ["snapzero", "commission_verify", "dome"], ["actzero", "get_snapshot", "dome"],
     ["nocheck", "commission_plan", "fixed"], ["nocheck", "commission_apply (dry run)", "fixed"], ["nocheck", "commission_apply (approve)", "fixed"], ["nocheck", "commission_verify", "fixed"], ["nocheck", "commission_apply (approve)", "dome"],
     ["nocheck", "commission_plan", "dome"], ["nocheck", "commission_apply (dry run)", "dome"], ["nocheck", "commission_verify", "dome"], ["presetsonly", "commission_apply (approve)", "dome"], ["scenesonly", "commission_plan", "fixed"],
     ["unpaired", "commission_plan", "fixed"], ["unpaired", "config_remediate (dry run)", "fixed"], ["astral", "commission_plan", "fixed"],
@@ -80,10 +85,11 @@ test("grant report: each rule 1 to 21 decides its row, an unknown agent and came
     ["plain", "ptz_move", "dome", "not_granted", 6], ["backward", "ptz_move", "dome", "not_granted", 6],
     ["plain", "ptz_preset", "dome", "not_granted", 7], ["still", "ptz_preset", "dome", "not_granted", 7],
     ["full", "ptz_preset", "odd", "not_granted", 8],
-    ["plain", "config_drift", "dome", "not_granted", 9],
+    ["plain", "config_drift", "dome", "not_granted", 9], ["plain", "commission_plan", "dome", "not_granted", 9], ["plain", "commission_verify", "dome", "not_granted", 9],
     ["noremediate", "config_remediate (approve)", "dome", "not_granted", 10], ["noremediate", "commission_apply (approve)", "dome", "not_granted", 10],
     ["badrate", "get_snapshot", "dome", "not_granted", 11], ["badrate", "ptz_move", "dome", "not_granted", 11], ["badrate", "ptz_preset", "dome", "not_granted", 11], ["badrate", "config_remediate (approve)", "dome", "not_granted", 11], ["badrate", "commission_apply (approve)", "dome", "not_granted", 11],
     ["zero", "get_snapshot", "dome", "not_granted", 12], ["zero", "ptz_move", "dome", "not_granted", 12], ["zero", "ptz_preset", "dome", "not_granted", 12], ["zero", "config_remediate (approve)", "dome", "not_granted", 12], ["zero", "commission_apply (approve)", "dome", "not_granted", 12],
+    ["snapzero", "get_snapshot", "dome", "not_granted", 12], ["actzero", "ptz_move", "dome", "not_granted", 12], ["actzero", "ptz_preset", "dome", "not_granted", 12], ["actzero", "config_remediate (approve)", "dome", "not_granted", 12], ["actzero", "commission_apply (approve)", "dome", "not_granted", 12],
     ["nogroups", "config_baseline", "dome", "not_granted", 13], ["nogroups", "config_drift", "dome", "not_granted", 13], ["nogroups", "config_remediate (dry run)", "dome", "not_granted", 13], ["nogroups", "config_remediate (approve)", "dome", "not_granted", 13],
     ["full", "config_baseline", "dome", "conditional", 15],
     ["full", "config_drift", "dome", "conditional", 16],
@@ -93,6 +99,7 @@ test("grant report: each rule 1 to 21 decides its row, an unknown agent and came
     ["full", "list_cameras", null, "granted", 20], ["full", "get_receipts", null, "granted", 20], ["full", "clock_check", "fixed", "granted", 20], ["full", "get_snapshot", "fixed", "granted", 20], ["full", "ptz_preset", "dome", "granted", 20], ["full", "ptz_preset", "hall", "granted", 20], ["full", "ptz_move", "dome", "granted", 20],
     ["still", "ptz_move", "dome", "granted", 20], ["rebase", "config_baseline", "fixed", "granted", 20], ["full", "commission_plan", "dome", "granted", 20], ["nogroups", "commission_plan", "dome", "granted", 20], ["full", "commission_apply (dry run)", "dome", "granted", 20], ["zero", "commission_apply (dry run)", "dome", "granted", 20],
     ["full", "commission_verify", "dome", "granted", 20], ["badrate", "commission_verify", "dome", "granted", 20], ["badrate", "clock_check", "dome", "granted", 20],
+    ["snapzero", "ptz_move", "dome", "granted", 20], ["snapzero", "commission_verify", "dome", "granted", 20], ["actzero", "get_snapshot", "dome", "granted", 20],
     ["nocheck", "commission_plan", "fixed", "not_granted", 21], ["nocheck", "commission_apply (dry run)", "fixed", "not_granted", 21], ["nocheck", "commission_apply (approve)", "fixed", "not_granted", 21], ["nocheck", "commission_verify", "fixed", "not_granted", 21], ["nocheck", "commission_apply (approve)", "dome", "not_granted", 21],
     ["nocheck", "commission_plan", "dome", "granted", 20], ["nocheck", "commission_apply (dry run)", "dome", "granted", 20], ["nocheck", "commission_verify", "dome", "granted", 20], ["presetsonly", "commission_apply (approve)", "dome", "conditional", 19], ["scenesonly", "commission_plan", "fixed", "granted", 20],
     ["unpaired", "commission_plan", "fixed", "not_granted", 21], ["unpaired", "config_remediate (dry run)", "fixed", "conditional", 17], ["astral", "commission_plan", "fixed", "granted", 20],
@@ -115,6 +122,7 @@ test("grant report: the limits printed with a row are the policy's own numbers",
     ["full", "get_snapshot", "dome"], ["rebase", "get_snapshot", "fixed"], ["full", "ptz_move", "dome"], ["still", "ptz_move", "dome"],
     ["full", "ptz_preset", "dome"], ["full", "ptz_preset", "hall"], ["full", "config_remediate (approve)", "dome"],
     ["full", "commission_apply (approve)", "dome"], ["rebase", "commission_verify", "fixed"], ["zero", "commission_verify", "dome"],
+    ["snapzero", "commission_verify", "dome"], ["noptz", "commission_apply (approve)", "dome"],
   ])).toEqual([
     ["full", "get_snapshot", ["30 snapshots per 60 s"]],
     ["rebase", "get_snapshot", ["no snapshot limit"]],
@@ -134,6 +142,14 @@ test("grant report: the limits printed with a row are the policy's own numbers",
     ["zero", "commission_verify", ["takes a spec, which the report does not read", refusal, "scenarios not eligible (a spec with scenarios needs config.aoa)",
       "writes a signed handoff and attempts a reference frame, a clock check and a position read, with no separate get_snapshot or clock_check grant",
       "reference frame unavailable under this policy", "a refused snapshot skips the frame and does not refuse the call"]],
+    ["snapzero", "commission_verify", ["takes a spec, which the report does not read", refusal, "scenarios not eligible (a spec with scenarios needs config.aoa)",
+      "writes a signed handoff and attempts a reference frame, a clock check and a position read, with no separate get_snapshot or clock_check grant",
+      "reference frame unavailable under this policy", "a refused snapshot skips the frame and does not refuse the call"]],
+    ["noptz", "commission_apply (approve)", ["takes a spec and an optional track file, and the report reads neither", refusal, "scenarios not eligible (a spec with scenarios needs config.aoa)",
+      "presets not eligible (a spec with presets needs a ptz grant)",
+      "writes a signed handoff and attempts a reference frame, a clock check and a position read, with no separate get_snapshot or clock_check grant",
+      "reference frame budget: no snapshot limit", "a refused snapshot skips the frame and does not refuse the call",
+      "2 actuations per 60 s, drawn before any later refusal and before the form; one approved apply draws one actuation however many parameters, preset moves and scenarios it changes"]],
   ]);
 });
 
@@ -148,13 +164,18 @@ test("grant report: the group rule written a second time matches the server's, a
     empty: [""], longest: ["a".repeat(128)], toolong: ["a".repeat(129)], denied: ["Time", "Network.Eth0", "Properties.User"], mixed: ["Time", "Image"],
   };
   const r = report({ agents: Object.fromEntries(Object.entries(grants).map(([agent, groups]) =>
-    [agent, { tools: ["config_remediate"], cameras: ["dome"], config: { groups, remediate: true }, rate: { actuationPerMin: 1 } }])) }, cameras);
+    [agent, { tools: ["config_remediate", "commission_plan"], cameras: ["dome", "fixed"], config: { groups, remediate: true }, rate: { actuationPerMin: 1 } }])) }, cameras);
   expect(cells(r, Object.keys(grants).flatMap((agent): Asked[] => [[agent, "config_remediate (dry run)", "dome"], [agent, "config_remediate (approve)", "dome"]]))).toEqual([
     ["empty", "config_remediate (dry run)", "dome", "conditional", 17], ["empty", "config_remediate (approve)", "dome", "conditional", 18],
     ["longest", "config_remediate (dry run)", "dome", "conditional", 17], ["longest", "config_remediate (approve)", "dome", "conditional", 18],
     ["toolong", "config_remediate (dry run)", "dome", "not_granted", 14], ["toolong", "config_remediate (approve)", "dome", "not_granted", 14],
     ["denied", "config_remediate (dry run)", "dome", "not_granted", 14], ["denied", "config_remediate (approve)", "dome", "not_granted", 14],
     ["mixed", "config_remediate (dry run)", "dome", "conditional", 17], ["mixed", "config_remediate (approve)", "dome", "conditional", 18],
+  ]);
+  // A spec parameter name has no length limit, so the 129-character group that rule 14 rules out still passes rule 21.
+  expect(cells(r, Object.keys(grants).map((agent): Asked => [agent, "commission_plan", "fixed"]))).toEqual([
+    ["empty", "commission_plan", "fixed", "granted", 20], ["longest", "commission_plan", "fixed", "granted", 20], ["toolong", "commission_plan", "fixed", "granted", 20],
+    ["denied", "commission_plan", "fixed", "not_granted", 21], ["mixed", "commission_plan", "fixed", "granted", 20],
   ]);
 });
 
@@ -329,6 +350,9 @@ test("grant report: the repository's own files give claude-main its rows and unt
   if ("problem" in result) throw new Error(result.problem);
   const digest = new Bun.CryptoHasher("sha256").update(policyBytes).digest("hex");
   expect(result.sha256).toBe(digest);
+  // The digest covers the bytes as read, also where decoding changes them (a byte that is not UTF-8).
+  const odd = Buffer.concat([Buffer.from('{"agents":{},"note":"'), Buffer.from([0xff]), Buffer.from('"}')]);
+  expect(grantReport(odd, "{}")).toMatchObject({ sha256: new Bun.CryptoHasher("sha256").update(odd).digest("hex") });
 
   const cameraIds = Object.keys(result.cameras);
   const every = (agent: string) => VARIANTS.flatMap((variant): Asked[] =>
@@ -363,7 +387,7 @@ test("grant report: the repository's own files give claude-main its rows and unt
   }
   expect([wrong, refused.length > 0]).toEqual([[], true]);
 
-  // The command with no arguments reads the two files beside it.
-  const run = cli();
-  expect([run.exit, run.stderr, run.stdout.split("\n")[1]]).toEqual([0, "", `policy.json sha256: ${digest}`]);
+  // The command with no arguments reads the two files beside it, wherever it is run from.
+  const run = Bun.spawnSync([process.execPath, "--no-install", join(import.meta.dir, "grant-report.ts")], { cwd: temp });
+  expect([run.exitCode, run.stderr.toString(), run.stdout.toString().split("\n")[1]]).toEqual([0, "", `policy.json sha256: ${digest}`]);
 });
