@@ -103,3 +103,12 @@ describe("tool registry drift", () => {
     expect(missing).toEqual([]);
   });
 });
+
+test("README tool list: the MCP tools feature bullet names each registered tool once", () => {
+  const registered = registrations.flatMap(({ names }) => names);
+  const expected = [1, [...registered].sort(), registered.length];
+  const lines = readFileSync(join(import.meta.dir, "README.md"), "utf8")
+    .split("\n").filter((line) => line.startsWith("- **MCP tools**"));
+  const names = lines.flatMap((line) => [...line.matchAll(/`([^`]+)`/g)].map((match) => match[1]!));
+  expect([lines.length, names.sort(), names.length]).toEqual(expected);
+}, 30000);
