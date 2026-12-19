@@ -217,3 +217,275 @@ test("a client call id shaped like the server's invocation id never replaces it"
   expect(receipt.invocation_id).not.toBe(clientId);
   expect(records.map(entry => entry.invocation_id)).toEqual([receipt.invocation_id]);
 });
+
+test("revocation window: camera requests, vault calls, receipt and exit after a token expiry that lands during the first camera request", async () => {
+  const { copyFileSync, cpSync, mkdirSync, readdirSync, symlinkSync } = await import("node:fs");
+  const T0 = Date.parse("2026-12-18T12:00:00.000Z");
+  const expiry = T0 + 500;
+  const password = "rev1-camera-password";
+  const token = "rev1-bearer-token";
+  const passwordForms = [password, Buffer.from(password).toString("base64"), Buffer.from("standin:" + password).toString("base64")];
+
+  // Times are relative to expiry. Only synchronous camera requests advance the clock.
+  const param = "/axis-cgi/param.cgi?action=list&group=Brand.ProdShortName,Properties.PTZ.PTZ";
+  const position = "/axis-cgi/com/ptz.cgi?query=position";
+  const end = (t: number) => [
+    ["vault /sign", t], ["reply result", t], ["expiry log", t], ["close completed", t], ["exit 0", t],
+  ];
+  const scenarios = [
+    {
+      ids: ["lobby"], ptz: false, call: { name: "list_cameras", arguments: {} }, texts: ["id=lobby |"],
+      expected: {
+        events: [["call sent", -500], ["camera lobby " + param, -500], ["timer due", 500], ...end(500)],
+        receipts: [["list_cameras allow returned 1 cameras", 500, "stand-in signature", 1]],
+        passwordSeen: false,
+      },
+    },
+    {
+      ids: ["dome"], ptz: true,
+      call: { name: "ptz_move", arguments: { camera: "dome", pan: 10, tilt: -5, zoom: 0 } },
+      texts: ["move sent to dome"],
+      expected: {
+        events: [
+          ["call sent", -500], ["camera dome " + position, -500], ["timer due", 500],
+          ["camera dome /axis-cgi/com/ptz.cgi?rpan=10&rtilt=-5&rzoom=0", 500],
+          ["camera dome " + position, 1500], ...end(2500),
+        ],
+        receipts: [["ptz_move allow moved via vapix", 2500, "stand-in signature", 1]],
+        passwordSeen: false,
+      },
+    },
+    {
+      ids: ["lobby", "gate", "hall"], ptz: false, call: { name: "list_cameras", arguments: {} },
+      texts: ["id=lobby |", "id=gate |", "id=hall |"],
+      expected: {
+        events: [
+          ["call sent", -500], ["camera lobby " + param, -500], ["timer due", 500],
+          ["camera gate " + param, 500], ["camera hall " + param, 1500], ...end(2500),
+        ],
+        receipts: [["list_cameras allow returned 3 cameras", 2500, "stand-in signature", 1]],
+        passwordSeen: false,
+      },
+    },
+  ];
+
+  // Isolate the gateway's globals and startup state in one child per call.
+  const runner = String.raw`
+import { existsSync, readFileSync } from "node:fs";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import {
+  JSONRPCMessageSchema, JSONRPCResultResponseSchema, InitializeResultSchema, CallToolResultSchema,
+} from "@modelcontextprotocol/sdk/types.js";
+
+const { ROOT, PEM: pem, PASSWORD: password } = process.env;
+const { T0, expiry, token, passwordForms, call, texts } = JSON.parse(process.env.INPUT);
+let clock = T0, initialized = false, passwordSeen = false;
+const events = [];
+const record = label => events.push([label, clock - expiry]);
+function checkPassword(text) {
+  if (passwordForms.some(form => text.includes(form))) passwordSeen = true;
+}
+
+globalThis.Date = class extends Date {
+  constructor(...args) { super(...(args.length ? args : [clock])); }
+  static now() { return clock; }
+};
+const realTimeout = globalThis.setTimeout, realClear = globalThis.clearTimeout;
+const held = new Set();
+globalThis.setTimeout = (fn, ms, ...args) => {
+  if (clock + ms !== expiry) return realTimeout(fn, ms, ...args);
+  const timer = {
+    cancelled: false, handed: false, referenced: true,
+    unref() { this.referenced = false; return this; },
+    hasRef() { return this.referenced; },
+    fire() { if (!this.cancelled) fn(...args); },
+  };
+  held.add(timer);
+  return timer;
+};
+globalThis.clearTimeout = timer => {
+  if (held.has(timer)) timer.cancelled = true;
+  else realClear(timer);
+};
+
+const success = body => ({ exitCode: 0, stdout: Buffer.from(body), stderr: Buffer.alloc(0) });
+Bun.spawnSync = argv => {
+  const command = JSON.stringify(argv);
+  checkPassword(command);
+  if (command === '["sysctl","-n","kern.boottime"]') return success("standin-boot\n");
+  if (argv[0] !== "curl") throw new Error("unexpected command " + argv[0]);
+  const url = new URL(argv.at(-1));
+  const path = url.pathname + url.search;
+  if (url.host === "vault") {
+    if (initialized) record("vault " + path);
+    const reply = value => success(JSON.stringify(value) + "\n200");
+    if (path === "/credential") return reply({ password });
+    if (path === "/public-key") return reply({ pem });
+    if (path === "/sign") return reply({ sig: "standin-signature" });
+    throw new Error("unexpected vault path " + path);
+  }
+  record("camera " + url.host + " " + path);
+  clock += 1000;
+  // A due timer must still wait for the event loop, as it would during spawnSync.
+  for (const timer of held) {
+    if (clock < expiry || timer.cancelled || timer.handed) continue;
+    timer.handed = true;
+    realTimeout(() => timer.fire(), 0);
+    record("timer due");
+  }
+  if (url.pathname.endsWith("/param.cgi")) return success("root.Brand.ProdShortName=AXIS STANDIN\nroot.Properties.PTZ.PTZ=yes\n");
+  if (url.search === "?query=position") return success("pan=12.50\ntilt=-3.00\nzoom=1\n");
+  return success("");
+};
+
+const realError = console.error, realClose = McpServer.prototype.close, realExit = process.exit;
+console.error = (...args) => {
+  realError(...args);
+  if (typeof args[0] === "string" && args[0].startsWith("gateway: token")) record("expiry log");
+};
+McpServer.prototype.close = async function (...args) {
+  await realClose.apply(this, args);
+  if (initialized) record("close completed");
+};
+process.exit = code => { record("exit " + code); };
+let handle;
+Bun.serve = options => {
+  handle = options.fetch;
+  return { stop() {} };
+};
+await import(ROOT + "/index.ts");
+
+const headers = { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: "Bearer " + token };
+async function send(id, method, params, schema) {
+  const response = await handle(new Request("http://g/mcp", {
+    method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+  }));
+  const body = await response.text();
+  checkPassword(body);
+  if (response.status !== 200) throw new Error("HTTP " + response.status);
+
+  // The final split field has no line ending. It cannot complete an SSE event.
+  const lines = body.split(/\r\n|\r|\n/);
+  const tail = lines.pop();
+  const matches = [];
+  let data = [];
+  for (const line of lines) {
+    if (line === "data" || line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+    if (line !== "" || !data.length) continue;
+    const message = JSONRPCMessageSchema.parse(JSON.parse(data.join("\n")));
+    if (message.id === id && ("result" in message || "error" in message)) matches.push(message);
+    data = [];
+  }
+  if (data.length || tail === "data" || tail.startsWith("data:")) throw new Error("unfinished data event");
+  if (matches.length !== 1) throw new Error(matches.length + " responses for id " + id);
+  const result = schema.parse(JSONRPCResultResponseSchema.parse(matches[0]).result);
+  return { result, session: response.headers.get("mcp-session-id") };
+}
+
+function finish(report) {
+  console.log(JSON.stringify({ ...report, passwordSeen }));
+  realExit(0);
+}
+try {
+  const { session } = await send(1, "initialize", {
+    protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "rev1", version: "0" },
+  }, InitializeResultSchema);
+  if (!session) throw new Error("missing mcp-session-id");
+  headers["mcp-session-id"] = session;
+  initialized = true;
+} catch (error) {
+  finish({ failure: "initialize: " + error.message });
+}
+
+record("call sent");
+try {
+  const { result } = await send(2, "tools/call", call, CallToolResultSchema);
+  if (result.isError !== undefined && result.isError !== false) throw new Error("isError");
+  const text = result.content.filter(item => item.type === "text").map(item => item.text).join("\n");
+  const missing = texts.filter(expected => !text.includes(expected));
+  if (!text || missing.length) throw new Error("text lacks " + missing.join(", "));
+  record("reply result");
+} catch (error) {
+  record("reply bad: " + error.message);
+}
+for (let i = 0; i < 40 && !events.some(([label]) => label.startsWith("exit ")); i++) {
+  await new Promise(resolve => realTimeout(resolve, 5));
+}
+
+function linesOf(name) {
+  const path = ROOT + "/receipts/" + name + ".jsonl";
+  if (!existsSync(path)) return [];
+  const text = readFileSync(path, "utf8");
+  checkPassword(text);
+  return text === "" ? [] : text.replace(/\n$/, "").split("\n");
+}
+const invocations = linesOf("invocations").map(line => JSON.parse(line));
+const receipts = linesOf("chain").map(line => {
+  const invalid = ["invalid receipt", line.slice(0, 120)];
+  let entry;
+  try { entry = JSON.parse(line); } catch { return invalid; }
+  const { action, decision, detail, ts, invocation_id, sig } = entry ?? {};
+  const tool = action?.tool;
+  if (![tool, decision, detail, ts, invocation_id].every(x => typeof x === "string") || !Number.isFinite(Date.parse(ts))) return invalid;
+  return [
+    tool + " " + decision + " " + detail.split(";")[0], Date.parse(ts) - expiry,
+    sig === "standin-signature" ? "stand-in signature" : "other signature: " + sig,
+    invocations.filter(row => row.invocation_id === invocation_id && row.tool === tool).length,
+  ];
+});
+finish({ events, receipts });
+`;
+
+  const expected = scenarios.map(scenario => scenario.expected);
+  const actual = scenarios.map(({ ids, ptz, call, texts }) => {
+    const root = mkdtempSync(join(tmpdir(), "rev1-"));
+    try {
+      for (const file of readdirSync(import.meta.dir)) {
+        if (file.endsWith(".ts") && !file.endsWith(".test.ts")) copyFileSync(join(import.meta.dir, file), join(root, file));
+      }
+      cpSync(join(import.meta.dir, "receipts-aar"), join(root, "receipts-aar"), {
+        recursive: true, filter: path => !path.endsWith(".test.ts"),
+      });
+      symlinkSync(join(import.meta.dir, "node_modules"), join(root, "node_modules"), "dir");
+      const runnerFile = join(root, "runner.mjs");
+      writeFileSync(runnerFile, runner);
+      const agent = "rev1-agent";
+      const tokenFile = join(root, "token.json");
+      writeFileSync(tokenFile, JSON.stringify({
+        agent, sha256: createHash("sha256").update(token).digest("hex"), expires: new Date(expiry).toISOString(),
+      }));
+      writeFileSync(join(root, "cameras.json"), JSON.stringify(Object.fromEntries(ids.map(id => [id, {
+        base: `http://${id}.invalid`, user: "standin", credKey: "standin-camera", protocol: "vapix", ptz,
+      }]))));
+      writeFileSync(join(root, "policy.json"), JSON.stringify({
+        agents: { [agent]: {
+          tools: ["list_cameras", "ptz_move"], cameras: ids,
+          ptz: { maxStep: 30, maxZoomStep: 5 }, rate: { actuationPerMin: 1000 },
+        } },
+      }));
+      const home = join(root, "home");
+      mkdirSync(home);
+      const env = {
+        PATH: process.env.PATH, HOME: home, AGENT_ID: agent, GATEWAY_LISTEN: "8443",
+        GATEWAY_TOKEN_FILE: tokenFile, GATEWAY_WITNESS_SOCKET: join(root, "witness.sock"),
+        GATEWAY_VAULT_SOCKET: join(root, "vault.sock"), ROOT: root, PASSWORD: password,
+        PEM: generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }).toString(),
+        INPUT: JSON.stringify({ T0, expiry, token, passwordForms, call, texts }),
+      };
+      const child = Bun.spawnSync([process.execPath, runnerFile], {
+        cwd: root, timeout: 8000, killSignal: "SIGKILL", maxBuffer: 1024 * 1024, env,
+      });
+      const stderr = child.stderr.toString();
+      if (child.exitCode !== 0 || child.signalCode) {
+        return { exitCode: child.exitCode, signal: child.signalCode, stderr: stderr.slice(0, 500) };
+      }
+      let report;
+      try { report = JSON.parse(child.stdout.toString()); } catch { return { failure: "invalid report JSON" }; }
+      if (typeof report?.passwordSeen !== "boolean") return { failure: "invalid report: passwordSeen" };
+      return { ...report, passwordSeen: report.passwordSeen || passwordForms.some(form => stderr.includes(form)) };
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  expect(actual).toEqual(expected);
+}, 30000);
