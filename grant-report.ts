@@ -46,7 +46,7 @@ function parse(text: string, file: string): { value: unknown } | { problem: stri
 }
 
 // The cameras file alone, which the server checks before it opens the policy file.
-function inventory(camerasText: string): { problem: string } | { cameras: Record<string, Camera> } {
+export function inventory(camerasText: string): { problem: string } | { cameras: Record<string, Camera> } {
   const parsed = parse(camerasText, "cameras");
   if ("problem" in parsed) return parsed;
   // The server's startup and its handlers disagree about entries that are not objects, so the report describes
