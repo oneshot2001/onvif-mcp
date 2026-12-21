@@ -58,7 +58,11 @@ process that can read the camera credentials can reach a camera directly, skip t
 leave no receipt (see "Out-of-band access" below). Other executable entry points in the
 repository: `test-client.ts` launches the real stdio server under a caller-chosen identity and
 still goes through the MCP handlers; `grant-report.ts` reads proposed policy and inventory files
-on its own and contacts no camera.
+on its own and contacts no camera; `fleet-report.ts` is a local offline CLI outside MCP policy
+that reads a caller-selected inventory (`--cameras`), receipt chain (`--chain`) and public
+verification key (`--key`), and prints a clock and drift report. It contacts no camera, looks up
+no credential, signs nothing and writes no receipt. `--agent` only filters which principal's
+receipts are reported; it grants nothing.
 - **Agents (untrusted for intent).** An agent may be prompt-injected or simply wrong. The policy
   gate, not the agent, is the security boundary. Assume the agent can send any JSON the tool
   schemas accept, in any order, concurrently, and can retry.
@@ -185,6 +189,15 @@ together.
   docs/nist-si-rmf.md:24); offline bundle
   verification, which trusts the metadata, trust policy and prior state it is given; and
   handoff rendering with its frame sidecars (render-handoff.ts).
+  The offline fleet report (fleet-report.ts) trusts the inventory, chain and public key it is
+  given: its "verified" means the chain verifies under the supplied key, which proves nothing
+  about whose key it is, and a substituted key with a re-signed chain verifies. Completeness is
+  checked only through the supplied `--expect-head` checkpoint, whose authenticity the caller must
+  establish independently; receipts after it can be removed undetected. Without a checkpoint the
+  report says "completeness not checked" and accepts any internally valid prefix, including an
+  empty chain. The supplied inventory decides which cameras appear, and rows join on camera id
+  alone, so a replacement camera under the same id inherits earlier results even when the camera
+  entry digest differs.
   `receipts-aar/` is TypeScript source, the AAR producer that index.ts imports
   (index.ts:13-15), not a log (2026-11-30 scan report).
 - `policy.json` holds seven agent entries: `claude-main` (all twelve tools on q6358 and q6325,
