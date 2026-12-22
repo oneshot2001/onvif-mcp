@@ -1,5 +1,5 @@
 // Offline only. Importing index.ts would start the server.
-import { createPublicKey } from "node:crypto";
+import { createHash, createPublicKey } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { escapeInvisible } from "./device-text";
@@ -40,7 +40,7 @@ function readText(path: string, code: string, cap?: number): string {
 
 // verifyChain never uses the key for an empty chain. Check the original public PEM
 // independently, including the DER length and algorithm before asking crypto to load it.
-function publicKey(path: string): string {
+function publicKey(path: string): { pem: string; sha256: string } {
   const pem = readText(path, "key-read", 128);
   const match = /^-----BEGIN PUBLIC KEY-----\n((?:[A-Za-z0-9+/=]{1,64}\n)+)-----END PUBLIC KEY-----\n?$/.exec(pem);
   if (!match) refuse("key-pem", "expected a single public key PEM");
@@ -51,7 +51,7 @@ function publicKey(path: string): string {
   try { key = createPublicKey(pem); }
   catch (error) { return refuse("key-type", `cannot load public key (${message(error)})`); }
   if (key.type !== "public" || key.asymmetricKeyType !== "ed25519") refuse("key-type", "expected an Ed25519 public key");
-  return pem;
+  return { pem, sha256: createHash("sha256").update(key.export({ type: "spki", format: "der" })).digest("hex") };
 }
 
 function instant(value: unknown): number | null {
@@ -141,10 +141,11 @@ type Options = { agent: string; since: string; cameras: string; chain: string; k
 function report(options: Options): string[] {
   const { agent, since, cameras, chain, key, expected } = options;
   const checked = inventory(readText(cameras, "cameras"));
-  if ("problem" in checked) refuse("cameras", checked.problem);
+  if ("problem" in checked) refuse("cameras", checked.problem.replace(/^grant report input problem: /, ""));
   const start = instant(since);
   if (start === null) refuse("since", `invalid UTC time ${quote(since)}`);
-  const records = readChain(chain, publicKey(key), agent, expected);
+  const verifier = publicKey(key);
+  const records = readChain(chain, verifier.pem, agent, expected);
   const head = records.at(-1) ?? { seq: 0, hash: "genesis" };
 
   // The verifier enforces consecutive sequence numbers. Keep that order even
@@ -180,7 +181,7 @@ function report(options: Options): string[] {
     }
   }
   return [
-    `onvif-mcp fleet report: from ${quote(cameras)}, ${quote(chain)} and ${quote(key)} only; no camera was contacted.`,
+    `onvif-mcp fleet report: from ${quote(cameras)}, ${quote(chain)} and ${quote(key)} (key sha256 ${verifier.sha256}); no camera was contacted.`,
     `expected cameras: ${fleet.size}`,
     `agent: ${quote(agent)}`,
     `window: ts >= ${since}`,
@@ -188,7 +189,7 @@ function report(options: Options): string[] {
     `states: pass ${counts.pass}, fail ${counts.fail}, could not read ${counts["could not read"]}, not applicable ${counts["not applicable"]}, not run ${counts["not run"]}`,
     `old-format records in window, not read: ${old}`,
     `chain head: seq ${head.seq} hash ${head.hash}`,
-    expected === undefined ? "completeness not checked" : `completeness checked against ${expected}`,
+    expected === undefined ? "completeness not checked" : `chain contains ${expected}; completeness after seq ${expected.split(":")[0]} not checked`,
     "", ...rows, "", footer,
   ];
 }

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -167,7 +167,7 @@ test("fleet report: refusals, rows and states for clock_check and config_drift o
     const tip = /^chain head: seq (\d+) hash ([0-9a-f]{64}|genesis)$/.exec(head);
     const complete = checkpoint === undefined
       ? completeness === "completeness not checked" ? "not checked" : malformed(completeness)
-      : completeness === `completeness checked against ${checkpoint}` ? `checked ${checkpoint.split(":")[0]}` : malformed(completeness);
+      : completeness === `chain contains ${checkpoint}; completeness after seq ${checkpoint.split(":")[0]} not checked` ? `checked ${checkpoint.split(":")[0]}` : malformed(completeness);
 
     const rows: string[] = [];
     const snapshots = new Set<string>();
@@ -271,7 +271,7 @@ test("fleet report: refusals, rows and states for clock_check and config_drift o
         return [c.name, exit, ["refused", code, seq]];
       }
       if (exit === 0 && err === "") {
-        const from = `onvif-mcp fleet report: from ${quote(cameras)}, ${quote(chain)} and ${quote(key)} only; no camera was contacted.`;
+        const from = `onvif-mcp fleet report: from ${quote(cameras)}, ${quote(chain)} and ${quote(key)} (key sha256 ${createHash("sha256").update(der).digest("hex")}); no camera was contacted.`;
         return [c.name, exit, report(out, from, hashes, checkpoint)];
       }
       return [c.name, exit, ["malformed", out, err]];
@@ -285,6 +285,108 @@ test("fleet report: refusals, rows and states for clock_check and config_drift o
   const root = mkdtempSync(join(tmpdir(), "fleet-report-a,b\u200b-"));
   try {
     const settled = await Promise.allSettled(cases.map(c => run(root, c)));
+    const results = settled.map(result => {
+      if (result.status === "rejected") throw result.reason;
+      return result.value;
+    });
+    expect(results).toEqual(expected);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 30000);
+
+test("fleet report: key SHA-256 on the first line, checkpoint wording and cameras refusal text", async () => {
+  const digestA = "fd110d301d2f077de1414b8f99f441b1403fab207b2052fbd2c065e4ee8e7dc2";
+  const digestB = "47dea58ea00fae9417ee19d76755bfef690899021132effb04fe1f9e4f0c8059";
+  const h1 = "f77a6e39563e263725e003ee6c81acf82f282e7548c205d055f310788e55a382";
+  const h2 = "1450a53fa84720147e10bae448800f8fa9318d6792d3fdf60c48e613c8cc049f";
+  const entry = { base: "http://camera.invalid", user: "standin", credKey: "standin-camera", ptz: false, protocol: "vapix" };
+  type Case = { name: string; seed: 1 | 2; cut?: boolean; checkpoint?: string; camerasText?: string };
+  const cases: Case[] = [
+    { name: "key-a", seed: 1 },
+    { name: "key-b", seed: 2 },
+    { name: "older-checkpoint", seed: 1, checkpoint: `1:${h1}` },
+    { name: "head-checkpoint", seed: 1, checkpoint: `2:${h2}` },
+    { name: "cut-older-checkpoint", seed: 1, cut: true, checkpoint: `1:${h1}` },
+    { name: "cameras-not-json", seed: 1, camerasText: "not json" },
+    { name: "cameras-empty", seed: 1, camerasText: "" },
+    { name: "cameras-array", seed: 1, camerasText: "[]" },
+    { name: "cameras-entry", seed: 1, camerasText: '{"q1":1}' },
+    { name: "cameras-bad-id", seed: 1, camerasText: JSON.stringify({ "bad id": entry }) },
+  ];
+
+  const root = mkdtempSync(join(tmpdir(), "fleet-report-key-\u200b-"));
+  const quote = (text: string) => escapeInvisible(JSON.stringify(text));
+  function report(name: string, digest: string, head: string, completeness: string) {
+    const dir = join(root, name);
+    const cameras = quote(join(dir, "cameras.json")), chain = quote(join(dir, "chain.jsonl")), key = quote(join(dir, "receipt.pub"));
+    const from = `onvif-mcp fleet report: from ${cameras}, ${chain} and ${key} (key sha256 ${digest}); no camera was contacted.`;
+    return [name, 0, [from, head, completeness], ""];
+  }
+  const refused = (name: string, problem: string) => [name, 1, [], `fleet report refused: cameras: ${problem}\n`];
+
+  async function run(c: Case) {
+    const dir = join(root, c.name);
+    mkdirSync(dir);
+    const cameras = join(dir, "cameras.json"), chain = join(dir, "chain.jsonl"), key = join(dir, "receipt.pub");
+    writeFileSync(cameras, c.camerasText ?? JSON.stringify({ q1: entry }));
+    const privateKey = createPrivateKey({
+      key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), Buffer.alloc(32, c.seed)]),
+      format: "der", type: "pkcs8",
+    });
+    writeFileSync(key, createPublicKey(privateKey).export({ type: "spki", format: "pem" }));
+    const receipt = (seq: number, ts: string, offset: string, prev: string) => {
+      const unsigned = {
+        seq, ts, principal: { role: "agent", type: "service", id: "sweep" },
+        action: { tool: "clock_check", params: { camera: "q1" } },
+        camera_entry_sha256: null, decision: "allow",
+        detail: `q1 clock: observed ${offset} s (±1 s) against this host's system clock`, prev,
+      };
+      const hash = createHash("sha256").update(JSON.stringify(unsigned)).digest("hex");
+      const sig = sign(null, Buffer.from(hash), privateKey).toString("base64");
+      return JSON.stringify({ ...unsigned, hash, sig }) + "\n";
+    };
+    const first = receipt(1, "2026-12-18T01:00:00Z", "+0.5", "genesis");
+    writeFileSync(chain, c.cut ? first : first + receipt(2, "2026-12-18T02:00:00Z", "+9", h1));
+
+    const args = ["--agent", "sweep", "--since", "2026-12-18T00:00:00Z", "--cameras", cameras, "--chain", chain, "--key", key,
+      ...(c.checkpoint ? ["--expect-head", c.checkpoint] : [])];
+    const child = Bun.spawn([process.execPath, "--no-install", join(import.meta.dir, "fleet-report.ts"), ...args],
+      { stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { ...process.env, TZ: "UTC" } });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 10000);
+    try {
+      const [exit, out, err] = await Promise.all([
+        child.exited, new Response(child.stdout).arrayBuffer(), new Response(child.stderr).arrayBuffer(),
+      ]);
+      const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+      const stdout = decoder.decode(out), stderr = decoder.decode(err);
+      if (child.signalCode === "SIGKILL") return [c.name, "timeout", [], stderr];
+      const lines = stdout.split("\n");
+      return [c.name, exit, stdout === "" ? [] : [lines[0], lines[7], lines[8]], stderr];
+    } finally {
+      clearTimeout(timer);
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await child.exited;
+    }
+  }
+
+  try {
+    const head = `chain head: seq 2 hash ${h2}`;
+    const older = `chain contains 1:${h1}; completeness after seq 1 not checked`;
+    const badId = quote('cameras.json camera id "bad id" must start with a letter and use only letters, digits, ".", "_" or "-"');
+    const expected = [
+      report("key-a", digestA, head, "completeness not checked"),
+      report("key-b", digestB, head, "completeness not checked"),
+      report("older-checkpoint", digestA, head, older),
+      report("head-checkpoint", digestA, head, `chain contains 2:${h2}; completeness after seq 2 not checked`),
+      report("cut-older-checkpoint", digestA, `chain head: seq 1 hash ${h1}`, older),
+      refused("cameras-not-json", "the cameras file is not JSON"),
+      refused("cameras-empty", "the cameras file is empty"),
+      refused("cameras-array", "the cameras file is not a plain object"),
+      refused("cameras-entry", 'camera "q1" is not an object'),
+      refused("cameras-bad-id", `${badId}; the server would not start with these files`),
+    ];
+    const settled = await Promise.allSettled(cases.map(run));
     const results = settled.map(result => {
       if (result.status === "rejected") throw result.reason;
       return result.value;
