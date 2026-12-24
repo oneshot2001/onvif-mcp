@@ -275,3 +275,28 @@ test("gate-probe: a token a bearer header cannot carry is refused without being 
   }));
   expect(rows).toEqual(expected);
 }, 30000);
+
+test("cli: the exact token in a tool list or a tool's text is replaced before printing", async () => {
+  const token = "stand.in+token";
+  const env = { ONVIF_GATEWAY_URL: "http://127.0.0.1:9/mcp", ONVIF_GATEWAY_TOKEN: token };
+  // A stubbed fetch answers the whole session, so no socket is opened.
+  const run = (args: string) => cli([], env, `"${process.execPath}" -e '
+    const token = process.env.ONVIF_GATEWAY_TOKEN;
+    globalThis.fetch = async (input, init) => {
+      if (init?.method === "GET") return new Response(null, { status: 405 });
+      const m = JSON.parse(init.body);
+      const reply = (result) => Response.json({ jsonrpc: "2.0", id: m.id, result });
+      if (m.method === "initialize") return reply({ protocolVersion: m.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "stub", version: "0" } });
+      if (m.method === "tools/list") return reply({ tools: [{ name: "echo-" + token, description: "says " + token + " twice " + token, inputSchema: { type: "object" } }] });
+      if (m.method === "tools/call") return reply({ content: [{ type: "text", text: "saw " + token + " at http://127.0.0.1:9/mcp, not standXin+token" }, { type: "text", text: JSON.stringify({ note: token, n: 5 }) }], isError: m.params.name === "refuse" });
+      return new Response(null, { status: 202 });
+    };
+    await import("./cli.ts");
+  ' cli.ts ${args}`);
+  const text = "saw [token] at http://127.0.0.1:9/mcp, not standXin+token\n{\"note\":\"[token]\",\"n\":5}\n";
+  expect([await run(""), await run("echo"), await run("refuse")]).toEqual([
+    { code: 0, out: "echo-[token]\tsays [token] twice [token]\n", err: "" },
+    { code: 0, out: text, err: "" },
+    { code: 1, out: text, err: "" },
+  ]);
+}, 30_000);

@@ -17,8 +17,8 @@ const fail = (message: string): never => { console.error(message); process.exit(
 
 const url = process.env.ONVIF_GATEWAY_URL, token = process.env.ONVIF_GATEWAY_TOKEN;
 if (!url || !token) fail(USAGE);
-// Messages never carry the token or the URL: an error text can echo either.
-const scrub = (text: string) => text.split(token!).join("[token]").split(url!).join("[gateway]");
+// Messages never carry the token or the URL: an error text can echo either. The tool list and tool text hide the exact token only.
+const hideToken = (text: string) => text.split(token!).join("[token]"), scrub = (text: string) => hideToken(text).split(url!).join("[gateway]");
 if (!/^[A-Za-z0-9._~+/=-]+$/.test(token!)) fail("ONVIF_GATEWAY_TOKEN has characters a bearer token cannot carry");
 let target: URL;
 try { target = new URL(url!); } catch { fail("ONVIF_GATEWAY_URL is not a URL"); }
@@ -73,11 +73,11 @@ try {
 let code = 0;
 try {
   if (tool === undefined) {
-    for (const t of (await client.listTools()).tools) console.log(`${t.name}\t${(t.description ?? "").split("\n")[0]}`);
+    for (const t of (await client.listTools()).tools) console.log(hideToken(`${t.name}\t${(t.description ?? "").split("\n")[0]}`));
   } else {
     // A preset recall can poll the camera for ~50 s before replying (gate-probe.ts uses the same 120 s).
     const result = await client.callTool({ name: tool, arguments: args }, undefined, { timeout: 120_000 });
-    console.log((result.content as Array<{ type: string; text?: string }>).filter((part) => part.type === "text").map((part) => part.text).join("\n"));
+    console.log(hideToken((result.content as Array<{ type: string; text?: string }>).filter((part) => part.type === "text").map((part) => part.text).join("\n")));
     if (result.isError === true) code = 1;
   }
 } catch (e) {
