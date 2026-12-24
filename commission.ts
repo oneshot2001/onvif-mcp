@@ -13,6 +13,7 @@ import { lockCamera } from "./camera-lock";
 import { createHash, createPublicKey, randomUUID, sign as edSign, verify as edVerify } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join, resolve, sep } from "node:path";
+import { isAlias, isScalar, parseDocument, visit, type Node } from "yaml";
 
 // Maintainer ruling 2026-12-05: provisional, measured on one AXIS Q6358-LE (AXIS OS 12.9.57).
 const PRESET_TOLERANCE = { degrees: 0.1, zoom: 2 };
@@ -221,6 +222,32 @@ class ModelMismatchError extends Error {
   }
 }
 
+// Bun.YAML.parse keeps the last value of a repeated key and reports nothing, so a second parser looks for repeats
+// (maintainer rulings 2026-12-21 and 2026-12-24). Its values are not used. Text it cannot read is refused: a repeat in
+// it would go unseen. Keys are compared as text, so 1 and "1" are one key, as in Bun; the core schema reads 010 as
+// Bun does, whatever version a %YAML line names. A name with a type tag is refused: the parsers read tags differently.
+function refuseRepeatedSettings(text: string): void {
+  const doc = parseDocument(text, { schema: "core", uniqueKeys: false });
+  // An alias stands for the nearest anchor of its name above it. Collected in one pass: Alias.resolve walks the whole document each time.
+  const anchors = new Map<string, Node>(), targets = new Map<unknown, Node | undefined>();
+  visit(doc, { Node(_, node) {
+    if (isAlias(node)) targets.set(node, anchors.get(node.source));
+    else if (node.anchor) anchors.set(node.anchor, node);
+  } });
+  visit(doc, { Map(_, map) {
+    const seen = new Set<string>();
+    for (const { key } of map.items) {
+      const name: unknown = isAlias(key) ? targets.get(key) : key;
+      const at = () => `line ${text.slice(0, (key as Node | null)?.range?.[0]).split("\n").length}`;
+      if (name !== null && (!isScalar(name) || name.tag)) throw new Error(`spec cannot be checked for repeated settings: a setting name must be plain text at ${at()}`);
+      const plain = String(name && name.value);
+      if (seen.has(plain)) throw new Error(`spec repeats the setting ${escapeInvisible(JSON.stringify(plain))} at ${at()}`);
+      seen.add(plain);
+    }
+  } });
+  if (doc.errors[0]) throw new Error(`spec cannot be checked for repeated settings: ${escapeInvisible(doc.errors[0].message.split("\n")[0]!.replace(/:$/, ""))}`);
+}
+
 export function readCommissionSpec(root: string, ref: string): { spec: Spec; sha256: string } {
   const dir = resolve(root, "specs");
   const file = resolve(dir, /\.ya?ml$/.test(ref) ? ref : `${ref}.yaml`);
@@ -233,6 +260,7 @@ export function readCommissionSpec(root: string, ref: string): { spec: Spec; sha
   const bytes = readFileSync(realFile);
   const raw = Bun.YAML.parse(bytes.toString()) as unknown;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("spec must be a YAML object");
+  refuseRepeatedSettings(bytes.toString());
   const doc = raw as Record<string, unknown>;
   const unknown = Object.keys(doc).filter((key) => !TOP_KEYS.includes(key));
   if (unknown.length) throw new Error(`unknown top-level key(s): ${unknown.join(", ")}`);

@@ -29,7 +29,10 @@ params:                       # Full.Param.Name → value; groups must be in age
 presets:                      # PTZ only; name → {pan,tilt,zoom} absolute; skipped on non-PTZ; name = 1 to 31 printable ASCII characters without " < > ~ : (else the spec is refused at load)
   Gate: { pan: 12.5, tilt: -8.0, zoom: 1200 }
 ```
-Parse with `Bun.YAML` (Bun ≥1.2.x ships it) — no new dependency. Unknown top-level keys → error exit, not ignored.
+Parse with `Bun.YAML` (Bun ≥1.2.x ships it). Unknown top-level keys → error exit, not ignored. A setting repeated within one
+mapping → error naming the setting and its line. `Bun.YAML` keeps the last value silently, so the `yaml` package reads the text a
+second time for this check only (maintainer rulings 2026-12-21 and 2026-12-24); its values are not used, and text it cannot read is refused.
+Not covered: a setting that a `<<` merge brings in and the mapping also sets itself; the mapping's own value is used.
 
 ### Policy
 Reuse the existing `config` block; **no new policy keys**. `commission_apply` requires

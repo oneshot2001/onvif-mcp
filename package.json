@@ -24,6 +24,7 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",
     "aar-kat-harness": "github:oneshot2001/aar#96fb57b",
+    "yaml": "^2.9.1",
     "zod": "^4.4.3"
   }
 }

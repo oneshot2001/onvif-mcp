@@ -240,6 +240,24 @@ describe("commission gates", () => {
     } finally { for (const spy of spies) spy.mockRestore(); }
   });
 
+  test("commission gate wiring: plan, apply and verify refuse a repeated setting before any camera call", async () => {
+    const h = harness();
+    writeFileSync(join(h.root, "specs/twice.yaml"), "spec: camspec/0.1\nname: twice\nparams:\n  Image.A: x\nparams:\n  Image.B: y\n");
+    const spies = (["vapix", "vapixPost", "configParams", "snapshot", "clockCheck", "observeEvents"] as const).map(name => spyOn(h.deps, name));
+    try {
+      const replies = [];
+      for (const tool of ["commission_plan", "commission_apply", "commission_verify"]) {
+        const result = await h.handlers[tool]!({ camera: "cam", spec: "twice", approve: true });
+        replies.push([tool, (result as { isError?: boolean }).isError, result.content[0]!.text]);
+      }
+      const refusal = 'spec repeats the setting "params" at line 5';
+      expect(replies).toEqual([["commission_plan", true, refusal], ["commission_apply", true, refusal], ["commission_verify", true, refusal]]);
+      expect(h.receipts.map(r => [r.tool, r.decision, r.detail])).toEqual(["commission_plan", "commission_apply", "commission_verify"].map(tool => [tool, "allow", `FAILED: ${refusal}`]));
+      expect(h.confirms).toEqual([]);
+      for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+    } finally { for (const spy of spies) spy.mockRestore(); }
+  });
+
   test("commission gate wiring: a symlink to a spec inside specs/ still loads", () => {
     const h = harness();
     writeFileSync(join(h.root, "specs/gate.yaml"), yaml);
@@ -4155,3 +4173,68 @@ test("commission checks nothing: a spec with no check on the camera is refused i
   }
   expect(observed).toEqual(expected);
 }, 30000);
+
+test("commission spec: a setting repeated within one mapping is refused by name, and the same key in different mappings loads", () => {
+  const root = mkdtempSync(join(tmpdir(), "onvif-commission-repeat-"));
+  roots.push(root);
+  mkdirSync(join(root, "specs"));
+  const head = "spec: camspec/0.1\nname: gate\n";
+  const load = (body: string) => {
+    writeFileSync(join(root, "specs/gate.yaml"), head + body);
+    try {
+      const { spec } = readCommissionSpec(root, "gate");
+      return { params: spec.params, presets: spec.presets, scenarios: spec.scenarios };
+    } catch (error) { return (error as Error).message; }
+  };
+  const loaded = (parts: object) => ({ params: {}, presets: [], scenarios: [], ...parts });
+  const corners = [[-0.9, -0.9], [0.9, -0.9], [0.9, 0.9]];
+  const area = "[[-0.9,-0.9],[0.9,-0.9],[0.9,0.9]]";
+  const expected: Array<[string, string, string | object]> = [
+    ["two params blocks", "params:\n  Image.A: required\nparams:\n  Image.B: ok\n", 'spec repeats the setting "params" at line 5'],
+    ["a parameter twice in one block", "params:\n  Image.A: x\n  Image.A: y\n", 'spec repeats the setting "Image.A" at line 5'],
+    ["on one line", "params: { Image.A: x, Image.A: y }\n", 'spec repeats the setting "Image.A" at line 3'],
+    ["quoted once", "params:\n  Image.A: x\n  'Image.A': y\n", 'spec repeats the setting "Image.A" at line 5'],
+    ["written with an escape", 'params:\n  Image.A: x\n  "Image.\\x41": y\n', 'spec repeats the setting "Image.A" at line 5'],
+    ["CRLF line ends", "params:\r\n  Image.A: x\r\n  Image.A: y\r\n", 'spec repeats the setting "Image.A" at line 5'],
+    ["two presets with one name", "presets:\n  Door: { pan: 1, tilt: 1, zoom: 1 }\n  Door: { pan: 2, tilt: 2, zoom: 2 }\n", 'spec repeats the setting "Door" at line 5'],
+    ["a number and its text", 'presets:\n  1: { pan: 1, tilt: 1, zoom: 1 }\n  "1": { pan: 2, tilt: 2, zoom: 2 }\n', 'spec repeats the setting "1" at line 5'],
+    ["inside a preset", "presets:\n  Door: { pan: 1, tilt: 1, zoom: 1, pan: 2 }\n", 'spec repeats the setting "pan" at line 4'],
+    ["inside a scenario", `scenarios:\n  - name: a\n    type: motion\n    objects: [human]\n    area: ${area}\n    name: b\n`, 'spec repeats the setting "name" at line 8'],
+    ["a hidden character in the name", 'params:\n  "A\\u200b": x\n  "A\\u200b": y\n', 'spec repeats the setting "A\\u200b" at line 5'],
+    ["an alias that repeats a name", "params:\n  Image.A: &k Image.B\n  Image.B: x\n  *k : y\n", 'spec repeats the setting "Image.B" at line 6'],
+    ["an alias first, repeated after it", "params:\n  Image.A: &k Image.B\n  *k : y\n  Image.B: x\n", 'spec repeats the setting "Image.B" at line 6'],
+    ["an alias that is another name", "params:\n  Image.A: &k Image.B\n  *k : y\n  Image.C: x\n", loaded({ params: { "Image.A": "Image.B", "Image.B": "y", "Image.C": "x" } })],
+    ["a redefined alias, each time another name", "params:\n  Image.A: &k Image.X\n  *k : a\n  Image.B: &k Image.Y\n  *k : b\n", loaded({ params: { "Image.A": "Image.X", "Image.X": "a", "Image.B": "Image.Y", "Image.Y": "b" } })],
+    ["a redefined alias that repeats a name", "params:\n  Image.A: &k Image.X\n  Image.Y: a\n  Image.B: &k Image.Y\n  *k : b\n", 'spec repeats the setting "Image.Y" at line 7'],
+    ["a number with a leading zero and its text", 'presets:\n  010: { pan: 1, tilt: 1, zoom: 1 }\n  "10": { pan: 2, tilt: 2, zoom: 2 }\n', 'spec repeats the setting "10" at line 5'],
+    ["a type tag on a name", "params:\n  !!binary Image.A: x\n  Image.A: y\n", "spec cannot be checked for repeated settings: a setting name must be plain text at line 4"],
+    ["a type tag on the second name", "params:\n  Image.A: x\n  !!binary Image.A: y\n", "spec cannot be checked for repeated settings: a setting name must be plain text at line 5"],
+    ["an alias moved from a name to a mapping", "applies_to: &k { models: [&k Image.A] }\nparams:\n  *k : x\n  Image.A: y\n", 'spec repeats the setting "Image.A" at line 6'],
+    ["an alias of a mapping as a name", "params: { Image.A: &k Image.B }\napplies_to: &k { models: [] }\npresets:\n  *k : { pan: 1, tilt: 1, zoom: 1 }\n", "spec cannot be checked for repeated settings: a setting name must be plain text at line 6"],
+    ["a list as a name, first", "params:\n  ? []\n  : x\n  Image.A: y\n", "spec cannot be checked for repeated settings: a setting name must be plain text at line 4"],
+    ["a mapping as a name, first", "params:\n  ? {}\n  : x\n  Image.A: y\n", "spec cannot be checked for repeated settings: a setting name must be plain text at line 4"],
+    ["text the checker cannot read", "params:\r  Image.A: x\r  Image.A: y\r", "spec cannot be checked for repeated settings: Nested mappings are not allowed in compact mappings at line 3, column 8"],
+    ["the same key in different mappings", `params: { Image.A: x }\nscenarios:\n  - { name: a, type: motion, objects: [human], area: ${area} }\n  - { name: b, type: motion, objects: [human], area: ${area} }\n`, loaded({ params: { "Image.A": "x" }, scenarios: ["a", "b"].map(name => ({ name, type: "motion", objects: ["human"], area: corners })) })],
+    ["names that differ only in case", "params:\n  Image.A: x\n  Image.a: y\n", loaded({ params: { "Image.A": "x", "Image.a": "y" } })],
+    ["names Bun reads apart", 'presets:\n  010: { pan: 1, tilt: 1, zoom: 1 }\n  "8": { pan: 2, tilt: 2, zoom: 2 }\n', loaded({ presets: [{ name: "8", pan: 2, tilt: 2, zoom: 2 }, { name: "10", pan: 1, tilt: 1, zoom: 1 }] })],
+    ["nothing but the head", "", loaded({})],
+  ];
+  expect<unknown>(expected.map(([name, body]) => [name, body, load(body)])).toEqual(expected);
+  // A %YAML 1.1 line must not change how the check reads a name: Bun reads 010 as 10 either way.
+  writeFileSync(join(root, "specs/gate.yaml"), `%YAML 1.1\n---\n${head}presets:\n  010: { pan: 1, tilt: 1, zoom: 1 }\n  "8": { pan: 2, tilt: 2, zoom: 2 }\n`);
+  expect(readCommissionSpec(root, "gate").spec.presets.map(preset => preset.name)).toEqual(["8", "10"]);
+  writeFileSync(join(root, "specs/gate.yaml"), `%YAML 1.1\n---\n${head}presets:\n  010: { pan: 1, tilt: 1, zoom: 1 }\n  "10": { pan: 2, tilt: 2, zoom: 2 }\n`);
+  expect(() => readCommissionSpec(root, "gate")).toThrow('spec repeats the setting "10" at line 7');
+});
+
+test("commission spec: the repeat check stays quick on a spec with thousands of names, aliases included", () => {
+  const root = mkdtempSync(join(tmpdir(), "onvif-commission-many-"));
+  roots.push(root);
+  mkdirSync(join(root, "specs"));
+  const lines = Array.from({ length: 4000 }, (_, i) => `  Image.A${i}: &k${i} Image.B${i}\n  *k${i} : x\n`);
+  writeFileSync(join(root, "specs/many.yaml"), `spec: camspec/0.1\nname: many\nparams:\n${lines.join("")}`);
+  const start = performance.now();
+  expect(Object.keys(readCommissionSpec(root, "many").spec.params)).toHaveLength(8000);
+  // About 0.05 s here; one walk of the document per alias took about 15 s.
+  expect(performance.now() - start).toBeLessThan(5000);
+}, 60_000);
