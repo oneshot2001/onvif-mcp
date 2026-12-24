@@ -4,6 +4,10 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 const [url, agent] = [process.argv[2]!, process.argv[3]!];
 const token = process.env.GW_TOKEN!;
+if (!/^[A-Za-z0-9._~+/=-]+$/.test(token)) {
+  console.error("gate-probe: GW_TOKEN has characters a bearer token cannot carry");
+  process.exit(2);
+}
 const calls: Array<[string, Record<string, unknown>]> = JSON.parse(process.argv[4] ?? "[]");
 const target = new URL(url);
 const loopback = ["127.0.0.1", "[::1]", "localhost"].includes(target.hostname);
@@ -23,7 +27,11 @@ for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "htt
     process.exit(2);
   }
 }
-const transport = new StreamableHTTPClientTransport(target, { requestInit: { headers: { authorization: `Bearer ${token}` } } });
+const transport = new StreamableHTTPClientTransport(target, {
+  requestInit: { headers: { authorization: `Bearer ${token}` } },
+  // A debug logLevel in a bunfig.toml would make fetch print the authorization header.
+  fetch: (input, init) => fetch(input, { ...init, verbose: false }),
+});
 const client = new Client({ name: `gate-probe-${agent}`, version: "0" });
 await client.connect(transport);
 const tools = (await client.listTools()).tools.map((t) => t.name);

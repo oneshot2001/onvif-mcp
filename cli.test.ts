@@ -234,3 +234,44 @@ test("gate-probe: a TLS-off or proxy setting stops the run before any request is
   }));
   expect(rows).toEqual(expected);
 }, 30000);
+
+test("gate-probe: a token a bearer header cannot carry is refused without being printed, and no request runs verbose", async () => {
+  const refusal = "gate-probe: GW_TOKEN has characters a bearer token cannot carry\n";
+  const connected = "probe-agent: connected, 1 tools: echo\n";
+  const expected: Array<[string, string, number, string, string]> = [
+    ["line break inside", "stand\nin-token", 2, "", refusal],
+    ["line break at the end", "stand-in-token\n", 2, "", refusal],
+    ["carriage return", "stand\rin-token", 2, "", refusal],
+    ["space", "stand in-token", 2, "", refusal],
+    ["not ASCII", "stand-in-tokén", 2, "", refusal],
+    ["quote", 'stand"in-token', 2, "", refusal],
+    ["empty", "", 2, "", refusal],
+    ["plain", "stand-in-token", 0, connected, "requests: false Bearer stand-in-token\n"],
+    ["every mark", "AZaz09._~+/=-", 0, connected, "requests: false Bearer AZaz09._~+/=-\n"],
+  ];
+  const shell = `"${process.execPath}" -e '
+    const requests = new Set();
+    globalThis.fetch = async (input, init) => {
+      const verbose = init?.verbose === false ? "false" : typeof init?.verbose + ":" + init?.verbose;
+      requests.add(verbose + " " + new Headers(init?.headers).get("authorization"));
+      if (init?.method !== "POST") return new Response(null, { status: 405 });
+      const m = JSON.parse(init.body);
+      if (m.method === "initialize") return Response.json({ jsonrpc: "2.0", id: m.id, result: {
+        protocolVersion: m.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "stub", version: "0" }
+      } });
+      if (m.method === "tools/list") return Response.json({ jsonrpc: "2.0", id: m.id, result: {
+        tools: [{ name: "echo", inputSchema: { type: "object" } }]
+      } });
+      return new Response(null, { status: 202 });
+    };
+    process.on("exit", () => {
+      if (requests.size) console.error("requests: " + [...requests].join(", "));
+    });
+    await import("./gate-probe.ts");
+  ' gate-probe.ts http://127.0.0.1:9/mcp probe-agent`;
+  const rows = await Promise.all(expected.map(async ([name, token]) => {
+    const { code, out, err } = await cli([], { GW_TOKEN: token }, shell);
+    return [name, token, code, out, err];
+  }));
+  expect(rows).toEqual(expected);
+}, 30000);
