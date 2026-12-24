@@ -60,7 +60,8 @@ repository: `test-client.ts` launches the real stdio server under a caller-chose
 still goes through the MCP handlers; `grant-report.ts` reads proposed policy and inventory files
 on its own and contacts no camera; `fleet-report.ts` is a local offline CLI outside MCP policy
 that reads a caller-selected inventory (`--cameras`), receipt chain (`--chain`) and public
-verification key (`--key`), and prints a clock and drift report. It contacts no camera, looks up
+verification key (`--key`), tries to read the kept snapshots that eligible receipts
+name, and prints a clock, drift and snapshot report. It contacts no camera, looks up
 no credential, signs nothing and writes no receipt. `--agent` only filters which principal's
 receipts are reported; it grants nothing.
 - **Agents (untrusted for intent).** An agent may be prompt-injected or simply wrong. The policy
@@ -198,6 +199,17 @@ together.
   empty chain. The supplied inventory decides which cameras appear, and rows join on camera id
   alone, so a replacement camera under the same id inherits earlier results even when the camera
   entry digest differs.
+  Kept snapshots are camera-derived bytes at a path a receipt names. For each `get_snapshot` receipt it
+  counts (this agent, in the window, an expected camera; earlier receipts included) that is an allow
+  with detail `saved <path>` and evidence `device_acknowledged` or `independently_sensed`, the report
+  opens the signed path if it is well-formed text and its dirname equals `dirname(resolve(chain))`.
+  That comparison is of text, not real paths, so a linked folder in the shared text is followed. The
+  open refuses a symlink at the file name itself; a hard link there reads like any other file. Only a
+  regular file of at most 7 MiB is accepted, and one byte past its size is requested to notice growth.
+  The bytes are only hashed and checked for the JPEG start and end markers. A pass means the bytes read
+  at report time match the signed SHA-256 and carry both markers. It does not show that the file stayed
+  the same before or after, or what the picture shows. Removing or changing a kept file turns a pass
+  into "could not read", so the row depends on files the chain does not protect.
   `receipts-aar/` is TypeScript source, the AAR producer that index.ts imports
   (index.ts:13-15), not a log (2026-11-30 scan report).
 - `policy.json` holds seven agent entries: `claude-main` (all twelve tools on q6358 and q6325,

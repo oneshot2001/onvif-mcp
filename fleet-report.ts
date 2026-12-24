@@ -1,10 +1,12 @@
 // Offline only. Importing index.ts would start the server.
 import { createHash, createPublicKey } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { CAMERA_REPLY_MAX_BYTES } from "./curl-args";
 import { escapeInvisible } from "./device-text";
 import { inventory } from "./grant-report";
 import { verifyChain } from "./receipt-chain";
+import { completeJpeg } from "./snapshot-content";
 
 const quote = (text: string) => escapeInvisible(JSON.stringify(text));
 const message = (error: unknown) => quote(error instanceof Error ? error.message : String(error));
@@ -63,11 +65,11 @@ function instant(value: unknown): number | null {
   return Number.isFinite(ms) && new Date(ms).toISOString() === normalized ? ms : null;
 }
 
-const checks = ["clock_check", "config_drift"] as const;
+const checks = ["clock_check", "config_drift", "get_snapshot"] as const;
 type Check = typeof checks[number];
 type Sample = {
   camera: string; tool: Check; seq: number; ts: string; hash: string; entry: string;
-  decision: "allow" | "deny"; detail: string;
+  decision: "allow" | "deny"; detail: string; evidence: unknown; result: unknown;
 };
 
 // Only seq and hash are established by verifyChain. Check every record, even
@@ -89,9 +91,7 @@ function checkRecord(line: string, agent: string) {
       if (entry != null && (typeof entry !== "string" || !/^[0-9a-f]{64}$/.test(entry))) {
         refuse("chain-record", `seq ${r.seq} invalid camera_entry_sha256`);
       }
-      if (tool !== "get_snapshot") {
-        sample = { camera, tool, seq: r.seq, ts: r.ts, hash: r.hash, entry: entry?.slice(0, 12) ?? "none", decision: r.decision, detail: r.detail };
-      }
+      sample = { camera, tool, seq: r.seq, ts: r.ts, hash: r.hash, entry: entry?.slice(0, 12) ?? "none", decision: r.decision, detail: r.detail, evidence: r.outcome_evidence, result: r.result_sha256 };
     }
   }
   return { seq: r.seq as number, hash: r.hash as string, time, old, sample };
@@ -111,15 +111,38 @@ function readChain(path: string, key: string, agent: string, expected?: string) 
   return records;
 }
 
+// The receipt says what the server saved, so read the kept file again. The signed path is used
+// as it is, and its folder is compared as text, not by real path.
+function keptProblem({ detail, evidence, result }: Sample, dir: string): string | null {
+  const path = detail.slice("saved ".length);
+  if (evidence !== "device_acknowledged" && evidence !== "independently_sensed") return "the receipt records no acknowledged reply";
+  if (!path.isWellFormed()) return "the signed path is not well-formed text";
+  if (dirname(path) !== dir) return "the signed path's folder is not the chain's folder, compared as text";
+  let bytes;
+  try { bytes = strictRead(path, CAMERA_REPLY_MAX_BYTES); }
+  catch (error) { return `cannot read the kept file (${message(error)})`; }
+  if (createHash("sha256").update(bytes).digest("hex") !== result) {
+    if (typeof result !== "string" || !/^[0-9a-f]{64}$/.test(result)) return "the receipt has no valid result_sha256";
+    return "the kept file does not match the signed SHA-256";
+  }
+  return completeJpeg(bytes) ? null : "the kept file lacks the JPEG start or end marker";
+}
+
 type State = "pass" | "fail" | "could not read" | "not applicable";
 const reading = /^([+-]\d+(?:\.\d+)?(?:e[+-]?\d+)?) s \(±(\d+(?:\.\d+)?(?:e[+-]?\d+)?) s\)$/;
-function classify({ camera, tool, decision, detail }: Sample): { state: State; note: string } {
+function classify(sample: Sample, dir: string): { state: State; note: string } {
+  const { camera, tool, decision, detail } = sample;
   if (decision === "deny") return { state: "not applicable", note: `denied: ${quote(detail)}` };
   if (tool === "config_drift") {
     if (detail === "no baseline") return { state: "not applicable", note: quote(detail) };
     if (detail === "drift: 0 changed, 0 added, 0 removed") return { state: "pass", note: quote(detail) };
     if (/^drift: \d+ changed, \d+ added, \d+ removed$/.test(detail) && /[1-9]/.test(detail)) {
       return { state: "fail", note: quote(detail) };
+    }
+  } else if (tool === "get_snapshot") {
+    if (detail.startsWith("saved ")) {
+      const problem = keptProblem(sample, dir);
+      return problem === null ? { state: "pass", note: quote(detail) } : { state: "could not read", note: `${problem}: ${quote(detail)}` };
     }
   } else {
     const prefix = `${camera} clock: observed `;
@@ -147,11 +170,12 @@ function report(options: Options): string[] {
   const verifier = publicKey(key);
   const records = readChain(chain, verifier.pem, agent, expected);
   const head = records.at(-1) ?? { seq: 0, hash: "genesis" };
+  const dir = dirname(resolve(chain));
 
   // The verifier enforces consecutive sequence numbers. Keep that order even
   // when the host clock steps backwards between two receipts.
   const fleet = new Map<string, Record<Check, Sample[]>>();
-  for (const camera of Object.keys(checked.cameras)) fleet.set(camera, { clock_check: [], config_drift: [] });
+  for (const camera of Object.keys(checked.cameras)) fleet.set(camera, { clock_check: [], config_drift: [], get_snapshot: [] });
   let old = 0;
   for (const record of records) {
     if (record.time < start) continue;
@@ -171,11 +195,11 @@ function report(options: Options): string[] {
         rows.push(`${camera}  ${check}  not run`);
         continue;
       }
-      const { state, note } = classify(latest);
+      const { state, note } = classify(latest, dir);
       counts[state]++;
       rows.push(`${camera}  ${check}  ${state}  seq ${latest.seq}  ts ${latest.ts}  hash ${latest.hash}  entry ${latest.entry}  ${note}`);
       for (const earlier of samples) {
-        const prior = classify(earlier).state;
+        const prior = classify(earlier, dir).state;
         if (prior !== "pass") rows.push(`  earlier  ${prior}  seq ${earlier.seq}  ts ${earlier.ts}  entry ${earlier.entry}`);
       }
     }
@@ -185,7 +209,7 @@ function report(options: Options): string[] {
     `expected cameras: ${fleet.size}`,
     `agent: ${quote(agent)}`,
     `window: ts >= ${since}`,
-    "checks: clock_check, config_drift (get_snapshot is not reported by this version)",
+    "checks: clock_check, config_drift, get_snapshot",
     `states: pass ${counts.pass}, fail ${counts.fail}, could not read ${counts["could not read"]}, not applicable ${counts["not applicable"]}, not run ${counts["not run"]}`,
     `old-format records in window, not read: ${old}`,
     `chain head: seq ${head.seq} hash ${head.hash}`,

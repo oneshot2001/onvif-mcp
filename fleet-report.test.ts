@@ -396,3 +396,164 @@ test("fleet report: key SHA-256 on the first line, checkpoint wording and camera
     rmSync(root, { recursive: true, force: true });
   }
 }, 30000);
+
+test("fleet report: get_snapshot rows reread each kept file named by a signed receipt", async () => {
+  const { realpathSync } = await import("node:fs");
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fleet-report-snapshots-")));
+  try {
+    const dir = join(root, "receipts");
+    const cameras = join(root, "cameras.json"), chain = join(dir, "chain.jsonl"), key = join(root, "receipt.pub");
+    mkdirSync(dir);
+    mkdirSync(join(dir, "sub"));
+    mkdirSync(join(root, "other"));
+    const jpeg = (size: number) => {
+      const bytes = Buffer.alloc(size, 0x20);
+      bytes.writeUInt16BE(0xffd8, 0);
+      bytes.writeUInt16BE(0xffd9, size - 2);
+      return bytes;
+    };
+    const good = jpeg(8), cap = jpeg(7340032), over = jpeg(7340033);
+    const changed = Buffer.from(good);
+    changed[2] = 0x21;
+    const fragment = Buffer.from("ffd8ffe00010", "hex");
+    const odd = join(dir, "odd\n\u202e.jpg");
+    const path = join(dir, "good.jpg");
+    writeFileSync(path, good);
+    writeFileSync(join(dir, "sub", "good.jpg"), good);
+    writeFileSync(join(root, "other", "good.jpg"), good);
+    writeFileSync(join(dir, "cap.jpg"), cap);
+    writeFileSync(join(dir, "over.jpg"), over);
+    writeFileSync(odd, good);
+    writeFileSync(join(dir, "frame-\ufffd.jpg"), good);
+    writeFileSync(join(dir, "changed.jpg"), changed);
+    writeFileSync(join(dir, "fragment.jpg"), fragment);
+    symlinkSync("good.jpg", join(dir, "link.jpg"));
+    const made = Bun.spawnSync(["mkfifo", join(dir, "fifo.jpg")]);
+    if (made.exitCode !== 0) throw new Error(`mkfifo failed: ${made.stderr}`);
+
+    const sha256 = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
+    const digest = sha256(good);
+    const saved = (file: string, result_sha256: unknown = digest) => ({
+      detail: `saved ${file}`, outcome_evidence: "device_acknowledged", result_sha256,
+    });
+    const ok = saved(path), gone = saved(`${dir}/gone.jpg`), failed = { detail: "capture FAILED" };
+    type Receipt = { detail: string; outcome_evidence?: string; result_sha256?: unknown; decision?: "deny" };
+    type Case = [camera: string, receipts: Receipt[], state: string, reason: string, earlier?: [index: number, state: string]];
+    const cases: Case[] = [
+      ["acknowledged", [ok], "pass", ""],
+      ["sensed", [{ ...ok, outcome_evidence: "independently_sensed" }], "pass", ""],
+      ["at-cap", [saved(`${dir}/cap.jpg`, sha256(cap))], "pass", ""],
+      ["odd-name", [saved(odd)], "pass", ""],
+      ["later-pass", [failed, ok], "pass", "", [0, "could not read"]],
+      ["earlier-lost", [ok, gone, ok], "pass", "", [1, "could not read"]],
+      ["later-fail", [ok, failed], "could not read", ""],
+      ["not-dispatched", [{ detail: "capture not dispatched" }], "could not read", ""],
+      ["bare-saved", [{ ...ok, detail: "saved" }], "could not read", ""],
+      ["unknown", [{ ...ok, outcome_evidence: "unknown" }], "could not read", "the receipt records no acknowledged reply: "],
+      ["no-evidence", [{ detail: ok.detail, result_sha256: digest }], "could not read", "the receipt records no acknowledged reply: "],
+      ["surrogate", [saved(`${dir}/frame-\ud800.jpg`)], "could not read", "the signed path is not well-formed text: "],
+      ["relative", [saved("good.jpg")], "could not read", "the signed path's folder is not the chain's folder, compared as text: "],
+      ["dot-dot", [saved(`${dir}/nosuchfolder/../good.jpg`)], "could not read", "the signed path's folder is not the chain's folder, compared as text: "],
+      ["dot", [saved(`${dir}/./good.jpg`)], "could not read", "the signed path's folder is not the chain's folder, compared as text: "],
+      ["double-slash", [saved(`${dir}//good.jpg`)], "could not read", "the signed path's folder is not the chain's folder, compared as text: "],
+      ["elsewhere", [saved(`${root}/other/good.jpg`)], "could not read", "the signed path's folder is not the chain's folder, compared as text: "],
+      ["subfolder", [saved(`${dir}/sub/good.jpg`)], "could not read", "the signed path's folder is not the chain's folder, compared as text: "],
+      ["last-slash", [saved(`${path}/`)], "could not read", 'cannot read the kept file ("ENOTDIR"): '],
+      ["missing", [gone], "could not read", 'cannot read the kept file ("ENOENT"): '],
+      ["symlink", [saved(`${dir}/link.jpg`)], "could not read", 'cannot read the kept file ("ELOOP"): '],
+      ["folder", [saved(`${dir}/.`)], "could not read", 'cannot read the kept file ("not a regular file"): '],
+      ["fifo", [saved(`${dir}/fifo.jpg`)], "could not read", 'cannot read the kept file ("not a regular file"): '],
+      ["over-cap", [saved(`${dir}/over.jpg`, sha256(over))], "could not read", 'cannot read the kept file ("file exceeds 7340032 bytes"): '],
+      ["changed", [saved(`${dir}/changed.jpg`)], "could not read", "the kept file does not match the signed SHA-256: "],
+      ["no-hash-field", [{ detail: ok.detail, outcome_evidence: ok.outcome_evidence }], "could not read", "the receipt has no valid result_sha256: "],
+      ["no-hash", [saved(path, null)], "could not read", "the receipt has no valid result_sha256: "],
+      ["hash-array", [saved(path, [digest])], "could not read", "the receipt has no valid result_sha256: "],
+      ["short-hash", [saved(path, "a".repeat(63))], "could not read", "the receipt has no valid result_sha256: "],
+      ["upper-hash", [saved(path, "A".repeat(64))], "could not read", "the receipt has no valid result_sha256: "],
+      ["long-hash", [saved(path, "a".repeat(65))], "could not read", "the receipt has no valid result_sha256: "],
+      ["fragment", [saved(`${dir}/fragment.jpg`, sha256(fragment))], "could not read", "the kept file lacks the JPEG start or end marker: "],
+      ["denied", [{ decision: "deny", detail: "camera not in policy" }], "not applicable", "denied: "],
+      ["never", [], "not run", ""],
+    ];
+
+    const entry = { base: "http://camera.invalid", user: "standin", credKey: "standin-camera", ptz: false, protocol: "vapix" };
+    writeFileSync(cameras, JSON.stringify(Object.fromEntries(cases.map(([camera]) => [camera, entry]))));
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    writeFileSync(key, publicKey.export({ type: "spki", format: "pem" }));
+    const fingerprint = sha256(publicKey.export({ type: "spki", format: "der" }));
+    const quote = (text: string) => escapeInvisible(JSON.stringify(text));
+    const records: string[] = [], rows: string[] = [];
+    let prev = "genesis";
+    for (const [camera, receipts, state, reason, earlier] of cases) {
+      const history = receipts.map(({ decision = "allow", detail, ...fields }) => {
+        const seq = records.length + 1;
+        const ts = `2026-12-18T01:00:00.${String(seq).padStart(3, "0")}Z`;
+        const unsigned = {
+          seq, ts, principal: { role: "agent", type: "service", id: "sweep" },
+          action: { tool: "get_snapshot", params: { camera } },
+          camera_entry_sha256: null, decision, detail, ...fields, prev,
+        };
+        const hash = sha256(JSON.stringify(unsigned));
+        const sig = sign(null, Buffer.from(hash), privateKey).toString("base64");
+        records.push(JSON.stringify({ ...unsigned, hash, sig }) + "\n");
+        prev = hash;
+        return { seq, ts, hash, detail };
+      });
+      rows.push(`${camera}  clock_check  not run`, `${camera}  config_drift  not run`);
+      const latest = history.at(-1);
+      const row = `${camera}  get_snapshot  ${state}`;
+      rows.push(latest ? `${row}  seq ${latest.seq}  ts ${latest.ts}  hash ${latest.hash}  entry none  ${reason}${quote(latest.detail)}` : row);
+      if (earlier) {
+        const [index, prior] = earlier;
+        const { seq, ts } = history[index]!;
+        rows.push(`  earlier  ${prior}  seq ${seq}  ts ${ts}  entry none`);
+      }
+    }
+    writeFileSync(chain, records.join(""));
+    const runs = [["absolute", chain], ["relative", "chain.jsonl"]] as const;
+    const expected = runs.map(([name, file]) => [name, 0, [
+      `onvif-mcp fleet report: from ${quote(cameras)}, ${quote(file)} and ${quote(key)} (key sha256 ${fingerprint}); no camera was contacted.`,
+      "expected cameras: 34",
+      'agent: "sweep"',
+      "window: ts >= 2026-12-18T00:00:00Z",
+      "checks: clock_check, config_drift, get_snapshot",
+      "states: pass 6, fail 0, could not read 26, not applicable 1, not run 69",
+      "old-format records in window, not read: 0",
+      `chain head: seq 37 hash ${prev}`,
+      "completeness not checked",
+      "", ...rows, "",
+      "A snapshot shows what the camera returned at that moment. It does not show that the camera ran the whole time or that recordings are intact. Clock offsets were measured by the onvif-mcp server against its own host clock at capture time; that host's sync was not checked. Rows join on camera id; a camera replaced under the same id inherits its history.",
+      "",
+    ], ""]);
+
+    async function run(name: string, file: string) {
+      const args = ["--agent", "sweep", "--since", "2026-12-18T00:00:00Z", "--cameras", cameras, "--chain", file, "--key", key];
+      const child = Bun.spawn([process.execPath, "--no-install", join(import.meta.dir, "fleet-report.ts"), ...args],
+        { cwd: dir, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { ...process.env, TZ: "UTC" } });
+      const timer = setTimeout(() => child.kill("SIGKILL"), 10000);
+      try {
+        const [exit, out, err] = await Promise.all([
+          child.exited, new Response(child.stdout).arrayBuffer(), new Response(child.stderr).arrayBuffer(),
+        ]);
+        const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+        const stdout = decoder.decode(out), stderr = decoder.decode(err);
+        if (child.signalCode === "SIGKILL") return [name, "timeout", [], stderr];
+        const lines = stdout.split("\n").map(line => line.replace(/"(ENOENT|ENOTDIR|ELOOP):(?:[^"\\]|\\.)*"/, '"$1"'));
+        return [name, exit, lines, stderr];
+      } finally {
+        clearTimeout(timer);
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        await child.exited;
+      }
+    }
+
+    const settled = await Promise.allSettled(runs.map(([name, file]) => run(name, file)));
+    const results = settled.map(result => {
+      if (result.status === "rejected") throw result.reason;
+      return result.value;
+    });
+    expect(results).toEqual(expected);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 30000);
