@@ -1,5 +1,5 @@
 // gate-probe: deterministic Streamable HTTP client for the gateway (physec network plan P1 gate).
-// Usage: GW_TOKEN=... bun gate-probe.ts https://<gateway>:<port>/mcp <agent> '[["list_cameras",{}]]'  (CA via NODE_EXTRA_CA_CERTS). The token is read from the environment and never printed.
+// Usage: GW_TOKEN=... bun gate-probe.ts https://<gateway>:<port>/mcp <agent> '[["list_cameras",{}]]'  (CA via NODE_EXTRA_CA_CERTS). The token is read from the environment; where a reply or an error repeats it exactly, [token] is printed in its place.
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 const [url, agent] = [process.argv[2]!, process.argv[3]!];
@@ -33,8 +33,17 @@ const transport = new StreamableHTTPClientTransport(target, {
   fetch: (input, init) => fetch(input, { ...init, verbose: false }),
 });
 const client = new Client({ name: `gate-probe-${agent}`, version: "0" });
-await client.connect(transport);
-const tools = (await client.listTools()).tools.map((t) => t.name);
+// Replace before cutting: a cut through the token would leave part of it.
+const scrub = (text: string) => text.split(token).join("[token]");
+let tools: string[] = [];
+try {
+  await client.connect(transport);
+  tools = (await client.listTools()).tools.map((t) => scrub(t.name));
+} catch (e) {
+  // Only the error's string form: uncaught, its stack, cause and other fields would be printed too.
+  console.error(`gate-probe: ${scrub(String(e))}`);
+  process.exit(1);
+}
 console.log(`${agent}: connected, ${tools.length} tools: ${tools.join(",")}`);
 for (const [name, args] of calls) {
   const t0 = Date.now();
@@ -42,7 +51,7 @@ for (const [name, args] of calls) {
     const r = await client.callTool({ name, arguments: args }, undefined, { timeout: 120_000 });
     const text = (r.content as any[]).filter((c) => c.type === "text").map((c) => c.text).join(" ").replace(/\s+/g, " ");
     const image = (r.content as any[]).find((c) => c.type === "image");
-    console.log(`${agent}: ${name}(${JSON.stringify(args)}) ${Date.now() - t0}ms -> ${text.slice(0, 160)}${image ? ` [image ${image.data.length} b64 chars]` : ""}`);
-  } catch (e) { console.log(`${agent}: ${name}(${JSON.stringify(args)}) ERROR ${String(e).slice(0, 200)}`); }
+    console.log(`${agent}: ${name}(${JSON.stringify(args)}) ${Date.now() - t0}ms -> ${scrub(text).slice(0, 160)}${image ? ` [image ${image.data.length} b64 chars]` : ""}`);
+  } catch (e) { console.log(`${agent}: ${name}(${JSON.stringify(args)}) ERROR ${scrub(String(e)).slice(0, 200)}`); }
 }
 await client.close();

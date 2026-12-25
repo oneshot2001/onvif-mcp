@@ -50,7 +50,9 @@ server process (index.ts:160, :292-317; camera-lock.ts:1-3).
    (index.ts:366). An admitted call can send further camera requests after its token expires
    (docs/nist-si-rmf.md:26). Shell clients in the repository, `cli.ts` and `gate-probe.ts`,
    refuse plain http off loopback, TLS checks turned off, and proxy variables
-   (cli.ts:25-38; gate-probe.ts:8-25).
+   (cli.ts:25-38; at `75edadb`, gate-probe.ts:12-29). `gate-probe.ts` replaces the exact token in the
+   tool names, tool text and errors it prints (its `scrub` helper, added after `75edadb`); a token
+   sent back split or encoded is not caught.
 
 ## Who can reach it
 Local stdio agents, gateway token holders and anything on the camera LAN can reach it. Any local

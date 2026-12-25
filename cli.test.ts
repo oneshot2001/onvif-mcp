@@ -300,3 +300,78 @@ test("cli: the exact token in a tool list or a tool's text is replaced before pr
     { code: 1, out: text, err: "" },
   ]);
 }, 30_000);
+
+test("gate-probe: the exact token in a reply or an error is replaced before printing, and each request is sent once as asked", async () => {
+  const connected = "probe-agent: connected, 1 tools: echo\n";
+  const call = 'probe-agent: echo({"k":1}) ';
+  const listed = 'requests: [["POST","initialize"],["POST","notifications/initialized"],["POST","tools/list"]';
+  const called = listed + ',["POST","tools/call","echo",{"k":1}]]; GET 1\n';
+  const expected: Array<[string, number, string, string]> = [
+    ["plain", 0, connected + call + "0ms -> hello\n", called],
+    ["token in a tool name", 0, "probe-agent: connected, 1 tools: echo-[token]-[token]\n" + call + "0ms -> hello\n", called],
+    ["token twice in tool text", 0, connected + call + "0ms -> saw [token] and [token], not standXin+token\n", called],
+    ["token across the cut in tool text", 0, connected + call + "0ms -> " + "x".repeat(150) + "[token] ta\n", called],
+    ["token across the cut in a call error", 0, connected + call + "ERROR Error: " + "y".repeat(185) + "[token] \n", called],
+    ["token in a refused connect", 1, "", "gate-probe: Error: Streamable HTTP error: Error POSTing to endpoint: bad Bearer [token]\n" +
+      'requests: [["POST","initialize"]]; GET 0\n'],
+    ["token in a list error, its cause and a field", 1, "", "gate-probe: Error: lost [token]\n" + listed + "]; GET 1\n"],
+  ];
+  const shell = `"${process.execPath}" -e '
+    Date.now = () => 0;
+    const token = process.env.GW_TOKEN;
+    const scenario = process.env.SCENARIO;
+    const requests = [];
+    let gets = 0;
+    globalThis.fetch = async (input, init) => {
+      const target = input?.href === "http://127.0.0.1:9/mcp";
+      // The SDK starts this GET in the background, so only its count is stable.
+      if (target && init?.method === "GET" && init.body === undefined) {
+        gets++;
+        return new Response(null, { status: 405 });
+      }
+      const slot = requests.push("INVALID") - 1;
+      if (!target || typeof init?.method !== "string" || typeof init.body !== "string") throw new Error("invalid request");
+      const m = JSON.parse(init.body);
+      if (typeof m?.method !== "string") throw new Error("invalid method");
+      const record = [init.method, m.method];
+      if (m.method === "tools/call") {
+        const args = m.params?.arguments;
+        if (typeof m.params?.name !== "string" || typeof args !== "object" || args === null || Array.isArray(args)) {
+          throw new Error("invalid call");
+        }
+        record.push(m.params.name, args);
+      }
+      requests[slot] = record;
+
+      const reply = (result) => Response.json({ jsonrpc: "2.0", id: m.id, result });
+      if (m.method === "initialize") {
+        if (scenario === "token in a refused connect") return new Response("bad Bearer " + token, { status: 401 });
+        return reply({ protocolVersion: m.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "stub", version: "0" } });
+      }
+      if (m.method === "tools/list") {
+        if (scenario === "token in a list error, its cause and a field") {
+          const error = new Error("lost " + token, { cause: new Error(token) });
+          error.path = token;
+          throw error;
+        }
+        const name = scenario === "token in a tool name" ? "echo-" + token + "-" + token : "echo";
+        return reply({ tools: [{ name, inputSchema: { type: "object" } }] });
+      }
+      if (m.method === "tools/call") {
+        if (scenario === "token across the cut in a call error") throw new Error("y".repeat(185) + token + " tail");
+        let text = "hello";
+        if (scenario === "token twice in tool text") text = "saw " + token + " and " + token + ", not standXin+token";
+        if (scenario === "token across the cut in tool text") text = "x".repeat(150) + token + " tail";
+        return reply({ content: [{ type: "text", text }] });
+      }
+      return new Response(null, { status: 202 });
+    };
+    process.on("exit", () => console.error("requests: " + JSON.stringify(requests) + "; GET " + gets));
+    await import("./gate-probe.ts");
+  ' gate-probe.ts http://127.0.0.1:9/mcp probe-agent '[["echo",{"k":1}]]'`;
+  const rows = await Promise.all(expected.map(async ([name]) => {
+    const { code, out, err } = await cli([], { GW_TOKEN: "stand.in+token", SCENARIO: name }, shell);
+    return [name, code, out, err];
+  }));
+  expect(rows).toEqual(expected);
+}, 30000);
