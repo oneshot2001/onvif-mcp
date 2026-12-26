@@ -24,7 +24,11 @@ const file = process.argv[2]!;
 // Report unreadable frames after writing the HTML and any requested PDF.
 let unreadableFrame: { code: string; path: string } | undefined;
 const h = JSON.parse(readFileSync(file, "utf8"));
-const esc = (v: unknown) => String(v ?? "—").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]!);
+// Every text the page takes from the handoff goes through esc. The hidden and text-direction characters that the notes
+// section shows as codes become the same codes here, which the h2 style then prints in capitals; quotation marks and
+// backslashes stay as they are.
+const shown = (text: string) => escapeInvisible(Array.from(text, (c) => c < " " || !c.isWellFormed() ? JSON.stringify(c).slice(1, -1) : c).join(""));
+const esc = (v: unknown) => shown(String(v ?? "—")).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]!);
 const rows = (items: any[], cols: string[]) => items.length
   ? `<table><tr>${cols.map((c) => `<th>${c}</th>`).join("")}</tr>${items.map((r) => `<tr>${cols.map((c) => `<td>${esc(r[c])}</td>`).join("")}</tr>`).join("")}</table>`
   : `<p class="muted">none</p>`;
@@ -103,6 +107,7 @@ table{border-collapse:collapse;width:100%;font-size:9.5pt}th,td{border-bottom:1p
 code,.mono{font-family:"JetBrains Mono",Menlo,monospace;font-size:8.5pt;word-break:break-all}.muted{color:#777}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:4px 24px}.sig{margin-top:40px;display:grid;grid-template-columns:1fr 1fr;gap:40px}.sig div{border-top:1px solid #111;padding-top:6px;font-size:9pt}
 .notes{margin-top:22px}.notes td{white-space:break-spaces;overflow-wrap:anywhere}
+body{overflow-wrap:anywhere}th{overflow-wrap:normal}
 </style>
 <h1>Camera commissioning handoff <span class="badge">${status}</span></h1>
 <p class="muted">PASS/FAIL covers camspec conformance only. Clock and scene observations are not part of it and do not establish time accuracy or physical location.</p>

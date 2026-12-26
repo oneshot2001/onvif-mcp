@@ -657,3 +657,132 @@ test("render-handoff notes: the page and the PDF print the signed notes as text 
     rmSync(root, { recursive: true, force: true });
   }
 }, 30000);
+
+test("render-handoff text: every text on the page shows hidden and text-direction characters as codes, and long words wrap", () => {
+  const root = mkdtempSync(join(tmpdir(), "onvif-render-text-"));
+  try {
+    const actual: unknown[][] = [];
+    const expected: unknown[][] = [];
+    const RAW = '\u202e<\u0001&\u200b\ud800"\\';
+    const CODE = '\\u202e&lt;\\u0001&amp;\\u200b\\ud800"\\';
+    const places: string[] = [];
+    function place(name: string) {
+      places.push(name);
+      return "[" + name + "|" + RAW + "|]";
+    }
+
+    function render(name: string, handoff: unknown) {
+      const file = join(root, name + ".json");
+      const path = join(root, name + ".html");
+      writeFileSync(file, JSON.stringify(handoff));
+      const result = Bun.spawnSync([process.execPath, join(import.meta.dir, "render-handoff.ts"), file], {
+        cwd: root, stdout: "pipe", stderr: "pipe",
+      });
+      const html = existsSync(path) ? readFileSync(path, "utf8") : "";
+      const hidden = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029\p{Bidi_Control}\p{Default_Ignorable_Code_Point}\ufffd]/u;
+      const run = [name, result.exitCode, result.stdout.toString(), result.stderr.toString(), hidden.test(html)];
+      const ok = [name, 0, path + "\n", "", false];
+      return { html, run, ok };
+    }
+
+    function checkPlaces(html: string) {
+      const printed = [...html.matchAll(/\[([\w.]+)\|(.*?)\|\]/gs)];
+      for (const name of places) {
+        actual.push([name, printed.filter((m) => m[1] === name).map((m) => m[2])]);
+        expected.push([name, name === "camera.id" ? [CODE, CODE] : [CODE]]);
+      }
+      places.length = 0;
+    }
+
+    const full = render("full", {
+      camera: { id: place("camera.id"), model: place("model"), firmware: place("firmware"), serial: place("serial") },
+      agent: place("agent"), artifact: place("artifact"),
+      spec: { name: place("spec.name"), sha256: place("spec.sha256") },
+      run: { started: place("started"), finished: place("finished") },
+      policy_sha256: place("policy.sha256"),
+      receipts: { first_seq: place("first_seq"), last_seq: place("last_seq"), chain_head_hash: place("chain_head") },
+      sig: place("sig"),
+      clock: { state: "ok", offset_s: 0, uncertainty_s: 1, ntp: {
+        enabled: place("enabled"), synced_since_restart: place("synced"), nts_enabled: place("nts"),
+        servers_source: place("source"), static_servers: [place("static")], advertised_servers: [place("advertised")],
+      } },
+      scene: {
+        reference_frame: { state: "ok", file: place("frame.file"), sha256: place("frame.sha256") },
+        ptz_position: { state: "ok", pan: place("pan"), tilt: place("tilt"), zoom: place("zoom") },
+        location: { text: place("location") },
+      },
+      scene_changes: {
+        previous_handoff: { file: place("previous.handoff") },
+        ptz_coordinate_difference: { pan: place("diff.pan"), tilt: place("diff.tilt"), zoom: place("diff.zoom") },
+        observed_offset_difference_s: place("diff.offset"), observed_offset_difference_allowance_s: place("allowance"),
+        previous_reference_frame: { file: place("previous.file"), sha256: place("previous.sha256") },
+      },
+      plan: [{ param: place("plan.param"), current: place("plan.current"), desired: place("plan.desired") }],
+      applied: [
+        { param: place("applied.param"), previous: place("applied.previous"), desired: place("applied.desired") },
+        { preset: place("preset"), pan: place("preset.pan"), tilt: place("preset.tilt"), zoom: place("preset.zoom") },
+        { scenario: place("applied.scenario"), type: place("applied.type"), id: place("applied.id") },
+      ],
+      verify: { passed: false, failed: [
+        { param: place("failed.param"), desired: place("failed.desired"), observed: place("failed.observed") },
+      ] },
+      rollback: { performed: place("performed"), verified: place("verified") },
+      scenarios: [{ name: place("scenario.name"), id: place("scenario.id"), type: place("scenario.type"), deployed: place("deployed") }],
+      observation: {
+        window_seconds: place("seconds"),
+        fired: { [place("fired.name")]: { count: place("count"), first: place("first"), last: place("last") } },
+        warnings: [place("warning")],
+      },
+      notes: "\u202e\n\\",
+    });
+    const notes = full.html.match(/<table class="notes">.*?<td>(.*?)<\/td>/s)?.[1];
+    actual.push([...full.run, full.html.includes("frame file missing"), notes]);
+    expected.push([...full.ok, true, '"\\u202e\\n\\\\"']);
+    checkPlaces(full.html);
+
+    const failures = render("failures", {
+      ...fixture,
+      clock: { state: "failed", reason: place("clock.reason") },
+      scene: {
+        reference_frame: { state: "failed", reason: place("frame.reason") },
+        ptz_position: { state: "failed", reason: place("position.reason") },
+      },
+    });
+    actual.push(failures.run);
+    expected.push(failures.ok);
+    checkPlaces(failures.html);
+
+    for (const [name, text, shown] of [
+      ["controls", "a\u0000b\u001fc", "a\\u0000b\\u001fc"],
+      ["short forms", "a\tb\nc\rd", "a\\tb\\nc\\rd"],
+      ["space and tilde", " ~", " ~"],
+      ["DEL and C1", "a\u007fb\u0080c\u009fd", "a\\u007fb\\u0080c\\u009fd"],
+      ["separators", "\u2028\u2029", "\\u2028\\u2029"],
+      ["direction", "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069",
+        "\\u061c\\u200e\\u200f\\u202a\\u202b\\u202c\\u202d\\u202e\\u2066\\u2067\\u2068\\u2069"],
+      ["hidden", "\u00ad\u200b\u200c\u200d\u2060\ufeff", "\\u00ad\\u200b\\u200c\\u200d\\u2060\\ufeff"],
+      ["two units", "\u{e0041}", "\\udb40\\udc41"],
+      ["warning sign", "\u26a0\ufe0f", "\u26a0\\ufe0f"],
+      ["lone surrogates", "\udc00a\ud800", "\\udc00a\\ud800"],
+      ["emoji and letters", "📷éאع中", "📷éאع中"],
+      ["quotation marks", '"q" \\ \\u202e', '"q" \\ \\u202e'],
+    ] as const) {
+      const page = render(name, { ...fixture, scene: {
+        reference_frame: { state: "failed", reason: "no frame" }, location: { text },
+      } });
+      const locations = [...page.html.matchAll(/Location \(entered by the installer, not verified\): (.*?)<\/p>/gs)];
+      actual.push([...page.run, locations.map((m) => m[1])]);
+      expected.push([...page.ok, [shown]]);
+    }
+
+    const style = full.html.match(/<style>(.*?)<\/style>/s)?.[1] ?? "";
+    actual.push(["style", style.split("\n").filter((line) => line.includes("overflow-wrap"))]);
+    expected.push(["style", [
+      ".notes{margin-top:22px}.notes td{white-space:break-spaces;overflow-wrap:anywhere}",
+      "body{overflow-wrap:anywhere}th{overflow-wrap:normal}",
+    ]]);
+    expect(actual).toEqual(expected);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 30000);
