@@ -375,3 +375,118 @@ test("gate-probe: the exact token in a reply or an error is replaced before prin
   }));
   expect(rows).toEqual(expected);
 }, 30000);
+
+test("gate-probe: a redirect is refused at every request, and the gateway URL and the token are found in the original text and replaced before printing", async () => {
+  const token = "stand.in+token";
+  const typed = "HTTP://LOCALHOST:9/a/../mcp?k=stand-in";
+  const href = "http://localhost:9/mcp?k=stand-in";
+  const holding = "http://127.0.0.1:9/stand.in+token";
+  const root = "http://localhost:9";
+  const abc = root + "/abc";
+  const mcp = root + "/mcp";
+  const connected = "probe-agent: connected, 1 tools: echo\n";
+  const echo = 'probe-agent: echo({"k":1}) ';
+  const after = 'probe-agent: after({"k":2}) 0ms -> hello\n';
+  const refusal = 'Error: UnexpectedRedirect fetching "[gateway]"';
+  const failed = "gate-probe: " + refusal + "\n";
+  const callFailed = connected + echo + "ERROR " + refusal + "\n" + after;
+  const hello = echo + "0ms -> hello\n" + after;
+  const initialize = 'requests: [["POST","error","initialize"]';
+  const initialized = initialize + ',["POST","error","notifications/initialized"]';
+  const listed = initialized + ',["POST","error","tools/list"]';
+  const called = listed + ',["POST","error","tools/call","echo",{"k":1}],["POST","error","tools/call","after",{"k":2}]]; GET ';
+  const complete = called + '["error"]\n';
+  const text = (shown: string) => connected + echo + "0ms -> " + shown + "\n" + after;
+  const expected: Array<[string, string, string, string, string, number, string, string]> = [
+    ["no redirect", token, typed, href, "hello", 0, connected + hello, complete],
+    ["redirect on initialize", token, typed, href, "hello", 1, "", failed + initialize + "]; GET []\n"],
+    ["redirect on notifications/initialized", token, typed, href, "hello", 1, "", failed + initialized + "]; GET []\n"],
+    ["redirect on the background GET", token, typed, href, "hello", 0, connected + hello, called + '["error","redirect refused"]\n'],
+    ["redirect on tools/list", token, typed, href, "hello", 1, "", failed + listed + ']; GET ["error"]\n'],
+    ["redirect on tools/call", token, typed, href, "hello", 0, callFailed, complete],
+    ["redirect on tools/call, URL holding the token", token, holding, holding, "hello", 0, callFailed, complete],
+    ["tool name: the URL twice", token, typed, href, "echo-" + href + "-" + href, 0,
+      "probe-agent: connected, 1 tools: echo-[gateway]-[gateway]\n" + hello, complete],
+    ["call error: overlap across the cut", "abcDEF", abc, abc, "y".repeat(180) + abc + "DEF tail", 0,
+      connected + echo + "ERROR Error: " + "y".repeat(180) + "[gateway] tai\n" + after, complete],
+    ["text: the URL typed and written", token, typed, href, typed + " " + href, 0, text("[gateway] [gateway]"), complete],
+    ["text: the typed URL a part of the written one", token, root, root + "/", root + "/ " + root + " " + root + "/x", 0,
+      text("[gateway] [gateway] [gateway]x"), complete],
+    ["text: the token runs past the end of the URL", "abcDEF", abc, abc, "at " + abc + "DEF now", 0, text("at [gateway] now"), complete],
+    ["text: the token runs into the URL", "ABhttp", abc, abc, "at AB" + abc + " now", 0, text("at [gateway] now"), complete],
+    ["text: the token joins two URLs", "abhttp", root + "/ab", root + "/ab", root + "/ab" + root + "/ab", 0, text("[gateway]"), complete],
+    ["text: the token inside the URL and alone", "ocal", abc, abc, abc + " ocal", 0, text("[gateway] [token]"), complete],
+    ["text: the token a word of the placeholder", "gateway", root + "/", root + "/", root + "/ gateway", 0, text("[gateway] [token]"), complete],
+    ["text: the token overlaps itself", "aba", mcp, mcp, "ababa aba", 0, text("[token] [token]"), complete],
+    ["text: the URL overlaps itself", token, root + "/http", root + "/http", root + "/" + root + "/http", 0, text("[gateway]"), complete],
+    ["text: matches that touch", "ab", mcp, mcp, "abab" + mcp + mcp + "ab", 0, text("[token][token][gateway][gateway][token]"), complete],
+    ["text: overlap across the cut", "abcDEF", abc, abc, "x".repeat(150) + abc + "DEF tail", 0, text("x".repeat(150) + "[gateway] "), complete],
+  ];
+  const shell = `"${process.execPath}" -e '
+    Date.now = () => 0;
+    const { SCENARIO: scenario, HREF, SAYS } = process.env;
+    const redirectOn = scenario.startsWith("redirect on ") ? scenario.slice("redirect on ".length).split(",")[0] : null;
+    const requests = [];
+    const gets = [];
+    const refusal = (href) => "UnexpectedRedirect fetching " + JSON.stringify(href);
+    const redirect = (input, init, record) => {
+      if (init.redirect === "error") throw new Error(refusal(input.href));
+      record.push("second server");
+    };
+    const request = async (input, init, get) => {
+      if (get) {
+        gets.push(init.redirect);
+        if (redirectOn === "the background GET") redirect(input, init, gets);
+        return new Response(null, { status: 405 });
+      }
+      const slot = requests.push("INVALID") - 1;
+      if (input?.href !== HREF || typeof init?.method !== "string" || typeof init.body !== "string") throw new Error("invalid request");
+      const m = JSON.parse(init.body);
+      if (typeof m?.method !== "string") throw new Error("invalid method");
+      const record = [init.method, init.redirect, m.method];
+      if (m.method === "tools/call") {
+        const args = m.params?.arguments;
+        if (typeof m.params?.name !== "string" || typeof args !== "object" || args === null || Array.isArray(args)) {
+          throw new Error("invalid call");
+        }
+        record.push(m.params.name, args);
+      }
+      requests[slot] = record;
+
+      const echo = m.method === "tools/call" && m.params.name === "echo";
+      const elsewhere = redirectOn === m.method && (m.method !== "tools/call" || echo);
+      if (elsewhere) redirect(input, init, record);
+      const reply = (result) => Response.json({ jsonrpc: "2.0", id: m.id, result });
+      if (m.method === "initialize") return reply({
+        protocolVersion: m.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "stub", version: "0" }
+      });
+      if (m.method === "tools/list") {
+        const name = elsewhere ? "elsewhere" : scenario.startsWith("tool name: ") ? SAYS : "echo";
+        return reply({ tools: [{ name, inputSchema: { type: "object" } }] });
+      }
+      if (m.method === "tools/call") {
+        if (echo && scenario.startsWith("call error: ")) throw new Error(SAYS);
+        const text = elsewhere ? "elsewhere" : echo && scenario.startsWith("text: ") ? SAYS : "hello";
+        return reply({ content: [{ type: "text", text }] });
+      }
+      return new Response(null, { status: 202 });
+    };
+    globalThis.fetch = (input, init) => {
+      const get = input?.href === HREF && init?.method === "GET" && init.body === undefined;
+      const response = request(input, init, get);
+      // The SDK drops errors from its background GET. Observe the rejection before passing it on.
+      if (!get) return response;
+      return response.catch((error) => {
+        gets.push(error?.message === refusal(HREF) ? "redirect refused" : "other error: " + error);
+        throw error;
+      });
+    };
+    process.on("exit", () => console.error("requests: " + JSON.stringify(requests) + "; GET " + JSON.stringify(gets)));
+    await import("./gate-probe.ts");
+  ' gate-probe.ts "$URL" probe-agent '[["echo",{"k":1}],["after",{"k":2}]]'`;
+  const rows = await Promise.all(expected.map(async ([name, token, url, href, says]) => {
+    const { code, out, err } = await cli([], { SCENARIO: name, GW_TOKEN: token, URL: url, HREF: href, SAYS: says }, shell);
+    return [name, token, url, href, says, code, out, err];
+  }));
+  expect(rows).toEqual(expected);
+}, 30000);
