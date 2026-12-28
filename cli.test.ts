@@ -490,3 +490,68 @@ test("gate-probe: a redirect is refused at every request, and the gateway URL an
   }));
   expect(rows).toEqual(expected);
 }, 30000);
+
+test("cli and gate-probe: a cli error hides the gateway URL as typed and as new URL writes it, and gate-probe refuses an unset token", async () => {
+  const typed = "HTTP://stand-in:stand^in@LOCALHOST:9/a/../mcp";
+  const href = "http://stand-in:stand%5Ein@localhost:9/mcp";
+  const abc = "http://localhost:9/abc";
+  const token = "stand.in+token";
+  const redirect = 'UnexpectedRedirect fetching "' + href + '"';
+  const connect = "could not connect to the gateway: ";
+  const unknown = "; the call may have run: check get_receipts before retrying\n";
+  // What a run sends: the requests that are not a GET, in order, then its background GETs.
+  const sent = (token: string, at: string, gets: number, ...methods: string[]) => "requests: " + JSON.stringify(methods.map((method) => ["POST", at, "Bearer " + token, method])) +
+    "; GET " + JSON.stringify(Array(gets).fill([at, "Bearer " + token])) + "\n";
+  const start = ["initialize", "notifications/initialized"];
+  const list = [...start, "tools/list"], call = [...start, "tools/call"];
+  const refusal = "gate-probe: GW_TOKEN has characters a bearer token cannot carry\n";
+  const connected = "probe-agent: connected, 1 tools: echo\n";
+  // Name, client, token (null: unset), gateway URL as typed, method whose request fails, its error text, then exit, stdout and stderr.
+  const expected: Array<[string, string, string | null, string, string, string, number, string, string]> = [
+    ["connect: a refused redirect", "cli.ts", token, typed, "initialize", redirect, 2, "",
+      connect + 'UnexpectedRedirect fetching "[gateway]"\n' + sent(token, href, 0, "initialize")],
+    ["list: a refused redirect", "cli.ts", token, typed, "tools/list", redirect, 2, "",
+      'UnexpectedRedirect fetching "[gateway]"\n' + sent(token, href, 1, ...list)],
+    ["call: a refused redirect", "cli.ts echo", token, typed, "tools/call", redirect, 2, "",
+      'UnexpectedRedirect fetching "[gateway]"' + unknown + sent(token, href, 1, ...call)],
+    ["call: both forms and the token", "cli.ts echo", token, typed, "tools/call", typed + " " + href + " " + token, 2, "",
+      "[gateway] [gateway] [token]" + unknown + sent(token, href, 1, ...call)],
+    ["call: the token runs past the end of the URL", "cli.ts echo", "abcDEF", abc, "tools/call", abc + "DEF tail", 2, "",
+      "[gateway] tail" + unknown + sent("abcDEF", abc, 1, ...call)],
+    ["connect: the token a word of the placeholder", "cli.ts", "gateway", abc, "initialize", abc + " gateway", 2, "",
+      connect + "[gateway] [token]\n" + sent("gateway", abc, 0, "initialize")],
+    ["unset token", "gate-probe.ts", null, abc, "none", "", 2, "", refusal + sent("", abc, 0)],
+    ["the word undefined as the token", "gate-probe.ts", "undefined", abc, "none", "", 0, connected, sent("undefined", abc, 1, ...list)],
+  ];
+  const rows = await Promise.all(expected.map(async ([name, client, token, url, failing, says]) => {
+    const [file, tool = ""] = client.split(" ");
+    const args = file === "cli.ts" ? tool : '"$ONVIF_GATEWAY_URL" probe-agent';
+    // A stubbed fetch answers the whole session, so no socket is opened. The SDK sends its GET in the background, so GETs have a list
+    // of their own. Bun would load a local .env, and with it a real GW_TOKEN, without --no-env-file.
+    const shell = `"${process.execPath}" --no-env-file -e '
+      const requests = [], gets = [];
+      globalThis.fetch = async (input, init) => {
+        const authorization = new Headers(init?.headers).get("authorization");
+        if (init?.method === "GET") {
+          gets.push([String(input), authorization]);
+          return new Response(null, { status: 405 });
+        }
+        const slot = requests.push("INVALID") - 1;
+        const m = JSON.parse(init.body);
+        requests[slot] = [init.method, String(input), authorization, m.method];
+        if (m.method === process.env.FAILING) throw new Error(process.env.SAYS);
+        const reply = (result) => Response.json({ jsonrpc: "2.0", id: m.id, result });
+        if (m.method === "initialize") return reply({ protocolVersion: m.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "stub", version: "0" } });
+        if (m.method === "tools/list") return reply({ tools: [{ name: "echo", inputSchema: { type: "object" } }] });
+        return new Response(null, { status: 202 });
+      };
+      process.on("exit", () => console.error("requests: " + JSON.stringify(requests) + "; GET " + JSON.stringify(gets)));
+      await import("./${file}");
+    ' ${file} ${args}`;
+    const { code, out, err } = await cli([], {
+      ONVIF_GATEWAY_URL: url, FAILING: failing, SAYS: says, ONVIF_GATEWAY_TOKEN: token ?? "stand-in-cli-token", ...(token === null ? {} : { GW_TOKEN: token }),
+    }, shell);
+    return [name, client, token, url, failing, says, code, out, err];
+  }));
+  expect(rows).toEqual(expected);
+}, 30000);

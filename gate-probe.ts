@@ -2,8 +2,9 @@
 // Usage: GW_TOKEN=... bun gate-probe.ts https://<gateway>:<port>/mcp <agent> '[["list_cameras",{}]]'  (CA via NODE_EXTRA_CA_CERTS). The token is read from the environment; where a listed tool name, tool text or the error of a failed connect, tool list or call repeats it exactly, its match is replaced with [token]. Gateway URL matches and overlapping matches that include one are replaced with [gateway].
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { gatewayScrub } from "./gateway-scrub";
 const [url, agent] = [process.argv[2]!, process.argv[3]!];
-const token = process.env.GW_TOKEN!;
+const token = process.env.GW_TOKEN ?? ""; // unset is refused below, as an empty token is
 if (!/^[A-Za-z0-9._~+/=-]+$/.test(token)) {
   console.error("gate-probe: GW_TOKEN has characters a bearer token cannot carry");
   process.exit(2);
@@ -34,25 +35,8 @@ const transport = new StreamableHTTPClientTransport(target, {
   fetch: (input, init) => fetch(input, { ...init, redirect: "error", verbose: false }),
 });
 const client = new Client({ name: `gate-probe-${agent}`, version: "0" });
-// Replace before cutting: a cut through the token or the URL would leave part of it. When fetch refuses a redirect, its
-// message holds the URL as target.href writes it (Bun 1.3.5), not as typed. Matches are looked for in the text as it
-// came, never in a placeholder, and matches that overlap are replaced as one.
-const hidden = [[target.href, "[gateway]"], [url, "[gateway]"], [token, "[token]"]] as const;
-const scrub = (text: string) => {
-  let out = "";
-  for (let at = 0, end = 0; at < text.length; at = end) {
-    let label = "";
-    end = at + 1;
-    // Each match moves the end, so one that starts before it joins the same stretch.
-    for (let i = at; i < end; i++) for (const [value, name] of hidden) {
-      if (!value || !text.startsWith(value, i)) continue; // an unset token matches nothing
-      end = Math.max(end, i + value.length);
-      if (label !== "[gateway]") label = name;
-    }
-    out += label || text[at];
-  }
-  return out;
-};
+// Replace before cutting: a cut through the token or the URL would leave part of it.
+const scrub = gatewayScrub(target.href, url, token);
 let tools: string[] = [];
 try {
   await client.connect(transport);

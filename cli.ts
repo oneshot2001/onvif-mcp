@@ -8,6 +8,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import { gatewayScrub } from "./gateway-scrub";
 
 const USAGE = "usage: bun cli.ts                              list the tools\n" +
   "       bun cli.ts <tool> [--name value | --name=value ...]   (a value that parses as JSON is sent as JSON, else as text)\n" +
@@ -17,11 +18,13 @@ const fail = (message: string): never => { console.error(message); process.exit(
 
 const url = process.env.ONVIF_GATEWAY_URL, token = process.env.ONVIF_GATEWAY_TOKEN;
 if (!url || !token) fail(USAGE);
-// Messages never carry the token or the URL: an error text can echo either. The tool list and tool text hide the exact token only.
-const hideToken = (text: string) => text.split(token!).join("[token]"), scrub = (text: string) => hideToken(text).split(url!).join("[gateway]");
+// The tool list and tool text hide the exact token only. A connect error, and a list or call error other than a timeout (fixed text),
+// goes through scrub, below.
+const hideToken = (text: string) => text.split(token!).join("[token]");
 if (!/^[A-Za-z0-9._~+/=-]+$/.test(token!)) fail("ONVIF_GATEWAY_TOKEN has characters a bearer token cannot carry");
 let target: URL;
 try { target = new URL(url!); } catch { fail("ONVIF_GATEWAY_URL is not a URL"); }
+const scrub = gatewayScrub(target!.href, url!, token!);
 // The token goes out with the first request, so the CLI, not the gateway, refuses an
 // unprotected channel: https off loopback, and never with certificate checks turned off.
 const loopback = ["127.0.0.1", "[::1]", "localhost"].includes(target!.hostname);
