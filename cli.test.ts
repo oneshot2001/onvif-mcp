@@ -41,7 +41,8 @@ const canListen = listener !== undefined;
 afterAll(() => listener?.stop(true));
 
 async function cli(args: string[], env: Record<string, string> = { ONVIF_GATEWAY_URL: url, ONVIF_GATEWAY_TOKEN: TOKEN }, shell?: string, stdin?: string) {
-  const cmd = shell === undefined ? [process.execPath, "cli.ts", ...args] : ["/bin/sh", "-c", shell];
+  // Bun would load a local .env, and with it the settings a run leaves out, without --no-env-file.
+  const cmd = shell === undefined ? [process.execPath, "--no-env-file", "cli.ts", ...args] : ["/bin/sh", "-c", shell];
   const child = Bun.spawn(cmd, { cwd: import.meta.dir, env: { PATH: process.env.PATH ?? "", ...env }, stdin: stdin === undefined ? "ignore" : new Blob([stdin]), stdout: "pipe", stderr: "pipe" });
   const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   return { code, out, err };
@@ -527,18 +528,19 @@ test("cli and gate-probe: a cli error hides the gateway URL as typed and as new 
     const [file, tool = ""] = client.split(" ");
     const args = file === "cli.ts" ? tool : '"$ONVIF_GATEWAY_URL" probe-agent';
     // A stubbed fetch answers the whole session, so no socket is opened. The SDK sends its GET in the background, so GETs have a list
-    // of their own. Bun would load a local .env, and with it a real GW_TOKEN, without --no-env-file.
+    // of their own. A request is entered as INVALID before anything in it is read, so one that cannot be read still shows.
+    // Bun would load a local .env, and with it a real GW_TOKEN, without --no-env-file.
     const shell = `"${process.execPath}" --no-env-file -e '
       const requests = [], gets = [];
       globalThis.fetch = async (input, init) => {
-        const authorization = new Headers(init?.headers).get("authorization");
+        const slot = requests.push("INVALID") - 1;
         if (init?.method === "GET") {
-          gets.push([String(input), authorization]);
+          const get = gets.push(requests.pop()) - 1;
+          gets[get] = [String(input), new Headers(init.headers).get("authorization")];
           return new Response(null, { status: 405 });
         }
-        const slot = requests.push("INVALID") - 1;
         const m = JSON.parse(init.body);
-        requests[slot] = [init.method, String(input), authorization, m.method];
+        requests[slot] = [init.method, String(input), new Headers(init.headers).get("authorization"), m.method];
         if (m.method === process.env.FAILING) throw new Error(process.env.SAYS);
         const reply = (result) => Response.json({ jsonrpc: "2.0", id: m.id, result });
         if (m.method === "initialize") return reply({ protocolVersion: m.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "stub", version: "0" } });
