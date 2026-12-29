@@ -50,7 +50,7 @@ server process (index.ts:160, :292-317; camera-lock.ts:1-3).
    (index.ts:366). An admitted call can send further camera requests after its token expires
    (docs/nist-si-rmf.md:26). Shell clients in the repository, `cli.ts` and `gate-probe.ts`,
    refuse plain http off loopback, TLS checks turned off, and proxy variables
-   (cli.ts:25-38; at `75edadb`, gate-probe.ts:12-29). Neither follows a redirect: both pass
+   (at `c533fe6`, cli.ts:28-41; at `75edadb`, gate-probe.ts:12-29). Neither follows a redirect: both pass
    `redirect: "error"` to `fetch`. Neither sends a request when its token is unset or empty.
    `cli.ts` replaces the exact token with `[token]` in the listed tool names
    and descriptions and in the tool text it prints, inside JSON text and copied receipts too.
@@ -59,8 +59,9 @@ server process (index.ts:160, :292-317; camera-lock.ts:1-3).
    error of a failed connect, tool list or call; where the two overlap, the whole stretch prints as
    `[gateway]`. `cli.ts` replaces both in the same way in a connect error and in a list or call error other
    than a timeout, for which it prints fixed text (`gateway-scrub.ts` is the shared replacement). In the
-   names, descriptions and tool text it replaces the token only, so a gateway URL there prints, changed
-   only where it holds the token. A token sent back in part, split or encoded is not caught by either, nor, where the
+   tool names, the first line of each description and the tool text it prints, it replaces non-overlapping
+   exact token matches, from left to right, and no gateway URL: one there changes only where a replaced match
+   overlaps it. A token sent back in part, split or encoded is not caught by either, nor, where the
    URL is replaced, a URL sent back in part or in another form. In the tool text of
    `gate-probe.ts` each run of white space becomes one space
    before the match, so a typed URL that this changes can be missed there. What a tool's `outputSchema`
