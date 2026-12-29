@@ -26,8 +26,10 @@ let unreadableFrame: { code: string; path: string } | undefined;
 const h = JSON.parse(readFileSync(file, "utf8"));
 // Every text the page takes from the handoff goes through esc. The hidden and text-direction characters that the notes
 // section shows as codes become the same codes here, which the h2 style then prints in capitals; quotation marks and
-// backslashes stay as they are.
-const shown = (text: string) => escapeInvisible(Array.from(text, (c) => c < " " || !c.isWellFormed() ? JSON.stringify(c).slice(1, -1) : c).join(""));
+// backslashes stay as they are. The interlinear annotation characters, U+FFF9 to U+FFFB, print as nothing or as
+// a blank, and escapeInvisible leaves them as they are, so they become codes here, in the notes too, on this page only.
+const shown = (text: string) => escapeInvisible(Array.from(text, (c) => c < " " || !c.isWellFormed() ? JSON.stringify(c).slice(1, -1) : c).join(""))
+  .replace(/[\ufff9-\ufffb]/g, (c) => "\\u" + c.charCodeAt(0).toString(16));
 const esc = (v: unknown) => shown(String(v ?? "—")).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]!);
 const rows = (items: any[], cols: string[]) => items.length
   ? `<table><tr>${cols.map((c) => `<th>${c}</th>`).join("")}</tr>${items.map((r) => `<tr>${cols.map((c) => `<td>${esc(r[c])}</td>`).join("")}</tr>`).join("")}</table>`

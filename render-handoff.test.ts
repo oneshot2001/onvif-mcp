@@ -786,3 +786,42 @@ test("render-handoff text: every text on the page shows hidden and text-directio
     rmSync(root, { recursive: true, force: true });
   }
 }, 30000);
+
+test("render-handoff text: interlinear annotation characters show as codes in the title, a heading, the device block, a table cell, the location and the notes", async () => {
+  const { escapeInvisible } = await import("./device-text");
+  const root = mkdtempSync(join(tmpdir(), "onvif-render-annotation-"));
+  try {
+    // Name, text in the handoff, then what the page prints for it: in the first five places, and in the notes, which are quoted.
+    const cases = [
+      ["U+FFF9", "a\ufff9b", "a\\ufff9b", '"a\\ufff9b"'],
+      ["U+FFFA", "a\ufffab", "a\\ufffab", '"a\\ufffab"'],
+      ["U+FFFB", "a\ufffbb", "a\\ufffbb", '"a\\ufffbb"'],
+      ["side by side", "\ufffb\ufff9\ufff9\ufffa", "\\ufffb\\ufff9\\ufff9\\ufffa", '"\\ufffb\\ufff9\\ufff9\\ufffa"'],
+      ["the next two characters", "a\ufffc\ufffdb", "a\ufffc\ufffdb", '"a\ufffc\ufffdb"'],
+      ["a code that was typed", "a\\ufff9b", "a\\ufff9b", '"a\\\\ufff9b"'],
+    ] as const;
+    const pages = cases.map(([name, text]) => {
+      const file = join(root, name + ".json");
+      writeFileSync(file, JSON.stringify({
+        ...fixture, camera: { ...fixture.camera, id: text }, plan: [{ param: "p", current: text, desired: "d" }],
+        scene: { reference_frame: { state: "failed", reason: "no frame" }, location: { text } },
+        scene_changes: { previous_handoff: { file: text } }, notes: text,
+      }));
+      const result = Bun.spawnSync([process.execPath, join(import.meta.dir, "render-handoff.ts"), file], { cwd: root, stdout: "pipe", stderr: "pipe" });
+      const html = readFileSync(join(root, name + ".html"), "utf8");
+      const printed = [
+        /<title>Handoff (.*?)<\/title>/gs, /<h2>Changes since previous handoff (.*?)<\/h2>/gs, /<div>Camera: <b>(.*?)<\/b>/gs, /<td>p<\/td><td>(.*?)<\/td>/gs,
+        /<p>Location \(entered by the installer, not verified\): (.*?)<\/p>/gs, /not verified\)<\/th><\/tr><\/thead><tr><td>(.*?)<\/td>/gs,
+      ].map((place) => [...html.matchAll(place)].map((m) => m[1]));
+      // The fifth value is every raw annotation character anywhere on the page.
+      return [name, result.exitCode, result.stdout.toString(), result.stderr.toString(), html.match(/[\ufff9-\ufffb]/g) ?? [], ...printed];
+    });
+    // The shared function also shapes approval forms, tool replies and signed text, so it leaves these characters as they are.
+    expect([escapeInvisible("a\ufff9\ufffa\ufffbb"), ...pages]).toEqual([
+      "a\ufff9\ufffa\ufffbb",
+      ...cases.map(([name, , shown, notes]) => [name, 0, join(root, name + ".html") + "\n", "", [], [shown], [shown], [shown], [shown], [shown], [notes]]),
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 30000);
