@@ -557,3 +557,70 @@ test("cli and gate-probe: a cli error hides the gateway URL as typed and as new 
   }));
   expect(rows).toEqual(expected);
 }, 30000);
+
+test("cli and gate-probe: text about a tool schema hides the token and the gateway URL, and a mismatch or a schema that cannot be compiled is still reported", async () => {
+  const typed = "HTTP://stand-in:stand^in@LOCALHOST:9/a/../mcp";
+  const href = "http://stand-in:stand%5Ein@localhost:9/mcp";
+  const token = "stand.in+token";
+  const all = `${token} ${typed} ${href}`;
+  const unknown = 'unknown format "[token] [gateway] [gateway]" ignored in schema at path "#/properties/b"\n';
+  const listed = 'sent: ["initialize","notifications/initialized","tools/list"]\n';
+  const called = 'sent: ["initialize","notifications/initialized","tools/list","tools/call","tools/call"]\n';
+  const connected = "probe-agent: connected, 1 tools: echo\n";
+  const twice = (reply: string) => connected + `probe-agent: echo({"k":1}) ${reply}\nprobe-agent: echo({"k":2}) ${reply}\n`;
+  const fine = twice("0ms -> fine");
+  const mismatch = "ERROR McpError: MCP error -32602: Structured content does not match the tool's output schema: data must have required property ";
+  // Name, client, the tool's outputSchema (the structured content is always {"a":1}), then exit, stdout and stderr, which ends with the JSON-RPC methods sent.
+  const expected: Array<[string, string, object, number, string, string]> = [
+    ["match", "gate-probe.ts", { type: "object", required: ["a"] }, 0, fine, called],
+    ["unknown format", "gate-probe.ts", { type: "object", properties: { b: { type: "string", format: all } } }, 0, fine, unknown + unknown + called],
+    ["unknown format", "cli.ts", { type: "object", properties: { b: { type: "string", format: all } } }, 0, "echo\t\n", unknown + unknown + listed],
+    ["mismatch", "gate-probe.ts", { type: "object", required: [all] }, 0, twice(mismatch + "'[token] [gateway] [gateway]'"), called],
+    ["mismatch with $async", "gate-probe.ts", { $async: true, type: "object", required: [all] }, 1, fine,
+      "gate-probe: unhandled rejection\ngate-probe: unhandled rejection\n" + called],
+    ["cannot be compiled", "gate-probe.ts", { type: "object", $ref: "#/" + token }, 1, "", "gate-probe: Error: can't resolve reference #/[token] from id #\n" + listed],
+    ["cannot be compiled", "cli.ts", { type: "object", $ref: "#/" + token }, 2, "", "can't resolve reference #/[token] from id #\n" + listed],
+    ["another dropped rejection", "gate-probe.ts", { type: "object" }, 1, fine, "gate-probe: unhandled rejection\n" + called],
+    ["the other two log methods", "gateway-scrub.ts", {}, 0, "", "<log 1>\n<error 2>\nsent: []\n"],
+  ];
+  const rows = await Promise.all(expected.map(async ([name, file, schema]) => {
+    // A stubbed fetch answers the whole session, so no socket is opened. A request that is not a GET is entered as INVALID before it is read.
+    // The reply to a call waits a moment, so a rejection dropped during one call is handled before the next is answered.
+    const shell = `"${process.execPath}" --no-env-file -e '
+      Date.now = () => 0;
+      const sent = [];
+      globalThis.fetch = async (input, init) => {
+        const slot = sent.push("INVALID") - 1;
+        if (init?.method === "GET") {
+          sent.splice(slot, 1);
+          return new Response(null, { status: 405 });
+        }
+        const m = JSON.parse(init.body);
+        sent[slot] = m.method;
+        const reply = (result) => Response.json({ jsonrpc: "2.0", id: m.id, result });
+        if (m.method === "initialize") return reply({ protocolVersion: m.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "stub", version: "0" } });
+        if (m.method === "tools/list") return reply({ tools: [{ name: "echo", inputSchema: { type: "object" }, outputSchema: JSON.parse(process.env.SCHEMA) }] });
+        if (m.method !== "tools/call") return new Response(null, { status: 202 });
+        if (process.env.ROW === "another dropped rejection" && m.params.arguments.k === 1) Promise.reject({ toString() {
+          process.exitCode = 0;
+          queueMicrotask(() => { process.exitCode = 0; });
+          throw new Error(process.env.ALL);
+        } });
+        await Bun.sleep(1);
+        return reply({ content: [{ type: "text", text: "fine" }], structuredContent: { a: 1 } });
+      };
+      process.on("exit", () => console.error("sent: " + JSON.stringify(sent)));
+      const loaded = await import("./${file}");
+      if (process.env.ROW === "the other two log methods") {
+        const { logger } = loaded.scrubbedValidator((text) => "<" + text + ">")["_ajv"];
+        logger.log("log", 1);
+        logger.error("error", 2);
+      }
+    ' ${file} ${file === "gate-probe.ts" ? `"$ONVIF_GATEWAY_URL" probe-agent '[["echo",{"k":1}],["echo",{"k":2}]]'` : ""}`;
+    const { code, out, err } = await cli([], {
+      ONVIF_GATEWAY_URL: typed, ONVIF_GATEWAY_TOKEN: token, GW_TOKEN: token, ROW: name, ALL: all, SCHEMA: JSON.stringify(schema),
+    }, shell);
+    return [name, file, schema, code, out, err];
+  }));
+  expect(rows).toEqual(expected);
+}, 30000);

@@ -1,3 +1,5 @@
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+
 // Used by cli.ts and gate-probe.ts before they print: replaces the exact gateway URL, as typed and as new URL() writes
 // it (href), with [gateway] and the exact token with [token]. When fetch refuses a redirect, its message holds the URL
 // as href writes it (Bun 1.3.5), not as typed. Matches are looked for in the text as it came, never in a placeholder,
@@ -19,4 +21,13 @@ export function gatewayScrub(href: string, typed: string, token: string): (text:
     }
     return out;
   };
+}
+
+// The SDK's own validator, so tool schemas are checked as before; only where its schema library (ajv) logs changes: to
+// stderr through scrub, not to the console as it is. The SDK keeps the ajv instance in a private field (1.30.0).
+export function scrubbedValidator(scrub: (text: string) => string): AjvJsonSchemaValidator {
+  const validator = new AjvJsonSchemaValidator();
+  const say = (...parts: unknown[]) => console.error(scrub(parts.map(String).join(" ")));
+  validator["_ajv"].logger = { log: say, warn: say, error: say };
+  return validator;
 }

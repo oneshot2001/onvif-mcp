@@ -64,9 +64,17 @@ server process (index.ts:160, :292-317; camera-lock.ts:1-3).
    overlaps it. A token sent back in part, split or encoded is not caught by either, nor, where the
    URL is replaced, a URL sent back in part or in another form. In the tool text of
    `gate-probe.ts` each run of white space becomes one space
-   before the match, so a typed URL that this changes can be missed there. What a tool's `outputSchema`
-   makes the SDK's schema library or Bun print on stderr is not covered: an unknown `format` when either
-   client lists the tools, and in `gate-probe.ts` an `$async` schema that a result does not match.
+   before the match, so a typed URL that this changes can be missed there. What the SDK's schema library
+   (ajv) logs about a listed tool's `outputSchema`, an unknown `format` for example, goes to stderr through
+   the same replacement in both clients. In a schema path the library encodes a property name (`http://` as
+   `http%3A~1~1`), which can prevent an exact match: only exact occurrences left in the message are replaced,
+   so a gateway URL used as a property name prints in that form. For each rejection Bun delivers to the
+   `unhandledRejection` handler of `gate-probe.ts`, an `$async` schema that a result does not match for
+   example, it prints one fixed line without the reason and sets the exit to 1. Not covered: a rejection still
+   pending when a failed connect or tool list ends the run, and an awaited `close()` that rejects, which
+   prints Bun's own dump, unfiltered. What the schema library logs goes whole through the replacement,
+   character by character, with no size limit, so a large message costs memory and time.
+   `cli.ts` does not check a call result against the tool's advertised `outputSchema`.
 
 ## Who can reach it
 Local stdio agents, gateway token holders and anything on the camera LAN can reach it. Any local

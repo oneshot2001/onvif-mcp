@@ -2,7 +2,7 @@
 // Usage: GW_TOKEN=... bun gate-probe.ts https://<gateway>:<port>/mcp <agent> '[["list_cameras",{}]]'  (CA via NODE_EXTRA_CA_CERTS). The token is read from the environment; where a listed tool name, tool text or the error of a failed connect, tool list or call repeats it exactly, its match is replaced with [token]. Gateway URL matches and overlapping matches that include one are replaced with [gateway].
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { gatewayScrub } from "./gateway-scrub";
+import { gatewayScrub, scrubbedValidator } from "./gateway-scrub";
 const [url, agent] = [process.argv[2]!, process.argv[3]!];
 const token = process.env.GW_TOKEN ?? ""; // unset is refused below, as an empty token is
 if (!/^[A-Za-z0-9._~+/=-]+$/.test(token)) {
@@ -34,9 +34,16 @@ const transport = new StreamableHTTPClientTransport(target, {
   // A debug logLevel in a bunfig.toml would make fetch print the authorization header.
   fetch: (input, init) => fetch(input, { ...init, redirect: "error", verbose: false }),
 });
-const client = new Client({ name: `gate-probe-${agent}`, version: "0" });
 // Replace before cutting: a cut through the token or the URL would leave part of it.
 const scrub = gatewayScrub(target.href, url, token);
+const client = new Client({ name: `gate-probe-${agent}`, version: "0" }, { jsonSchemaValidator: scrubbedValidator(scrub) });
+// With "$async" in a tool's schema the SDK drops the validator's promise. Unhandled, a mismatch would make Bun print the
+// generated validator source, the schema's text in it. The calls that follow still run and the exit is 1, as without this.
+// The reason is not read: turning it into text can run its own code, which can throw, print or change the exit.
+process.on("unhandledRejection", () => {
+  process.exitCode = 1;
+  console.error("gate-probe: unhandled rejection");
+});
 let tools: string[] = [];
 try {
   await client.connect(transport);

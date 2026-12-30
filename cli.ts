@@ -8,7 +8,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
-import { gatewayScrub } from "./gateway-scrub";
+import { gatewayScrub, scrubbedValidator } from "./gateway-scrub";
 
 const USAGE = "usage: bun cli.ts                              list the tools\n" +
   "       bun cli.ts <tool> [--name value | --name=value ...]   (a value that parses as JSON is sent as JSON, else as text)\n" +
@@ -18,8 +18,8 @@ const fail = (message: string): never => { console.error(message); process.exit(
 
 const url = process.env.ONVIF_GATEWAY_URL, token = process.env.ONVIF_GATEWAY_TOKEN;
 if (!url || !token) fail(USAGE);
-// The tool list and tool text hide the exact token only. A connect error, and a list or call error other than a timeout (fixed text),
-// goes through scrub, below.
+// The tool list and tool text hide the exact token only. A connect error, a list or call error other than a timeout (fixed text),
+// and what the schema library logs about a listed tool's schema go through scrub, below.
 const hideToken = (text: string) => text.split(token!).join("[token]");
 if (!/^[A-Za-z0-9._~+/=-]+$/.test(token!)) fail("ONVIF_GATEWAY_TOKEN has characters a bearer token cannot carry");
 let target: URL;
@@ -63,7 +63,7 @@ if (rest.length === 1 && (rest[0] === "-" || rest[0]!.trimStart().startsWith("{"
   args = Object.fromEntries(entries);
 }
 
-const client = new Client({ name: "onvif-cli", version: "0.1.0" });
+const client = new Client({ name: "onvif-cli", version: "0.1.0" }, { jsonSchemaValidator: scrubbedValidator(scrub) });
 try {
   await client.connect(new StreamableHTTPClientTransport(target!, {
     requestInit: { headers: { Authorization: `Bearer ${token}` } },
