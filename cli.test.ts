@@ -576,6 +576,7 @@ test("cli and gate-probe: text about a tool schema hides the token and the gatew
     ["unknown format", "gate-probe.ts", { type: "object", properties: { b: { type: "string", format: all } } }, 0, fine, unknown + unknown + called],
     ["unknown format", "cli.ts", { type: "object", properties: { b: { type: "string", format: all } } }, 0, "echo\t\n", unknown + unknown + listed],
     ["mismatch", "gate-probe.ts", { type: "object", required: [all] }, 0, twice(mismatch + "'[token] [gateway] [gateway]'"), called],
+    ["match with $async", "gate-probe.ts", { $async: true, type: "object", required: ["a"] }, 0, fine, called],
     ["mismatch with $async", "gate-probe.ts", { $async: true, type: "object", required: [all] }, 1, fine,
       "gate-probe: unhandled rejection\ngate-probe: unhandled rejection\n" + called],
     ["cannot be compiled", "gate-probe.ts", { type: "object", $ref: "#/" + token }, 1, "", "gate-probe: Error: can't resolve reference #/[token] from id #\n" + listed],
