@@ -391,3 +391,76 @@ test("grant report: the repository's own files give claude-main its rows and unt
   const run = Bun.spawnSync([process.execPath, "--no-install", join(import.meta.dir, "grant-report.ts")], { cwd: temp });
   expect([run.exitCode, run.stderr.toString(), run.stdout.toString().split("\n")[1]]).toEqual([0, "", `policy.json sha256: ${digest}`]);
 });
+
+test("grant report: cameras whose limits differ print on separate rows, and one question prints every limit and both variants of a write tool", () => {
+  const policy = write(JSON.stringify({ agents: {
+    operator: { tools: ["ptz_preset", "ptz_move", "config_remediate"], cameras: ["dome", "hall"], ptz: { maxStep: 30, maxZoomStep: 5 }, rate: { actuationPerMin: 6 }, config: { groups: ["Image"], remediate: true } },
+    zoomer: { tools: ["ptz_move"], cameras: ["dome"], ptz: { maxStep: 0, maxZoomStep: 5 }, rate: { actuationPerMin: 2 } },
+    planner: { tools: ["commission_plan", "commission_apply"], cameras: ["dome"], rate: { actuationPerMin: 1 }, config: { groups: ["Image"] } },
+  } }));
+  const inventory = write(JSON.stringify({ dome: camera({ ptz: true }), hall: camera({ ptz: true, protocol: "onvif" }) }));
+  const held = "needs a readable baseline holding the parameter";
+  const form = "needs a readable baseline holding the parameter; before a change the server requires an MCP form acceptance naming this camera, then a recheck under the camera lock. The client supplies the answer; the server cannot establish that a person saw the form";
+  const refuses = "refuses a parameter outside the granted groups or one the hard-deny list matches";
+  // The test of the whole report above pins the three lines before these and the four after them.
+  const ask = (name: string, ...question: string[]) => {
+    const { exit, stdout, stderr } = cli("--policy", policy, "--cameras", inventory, ...question);
+    return [name, exit, stderr, ...stdout.split("\n").slice(3, -4)];
+  };
+  expect([ask("every agent"), ask("a preset recall", "operator", "ptz_preset", "hall"), ask("a write tool", "operator", "config_remediate", "dome")]).toEqual([
+    ["every agent", 0, "",
+      "camera dome: PTZ, vapix, accounts: main",
+      "camera hall: PTZ, onvif, accounts: main",
+      "",
+      'agent "operator"   cameras: dome, hall',
+      '  config groups: "Image"; a group not marked can still hold individually hard-denied parameters',
+      "  granted      ptz_preset                  dome       no confirmation form",
+      "      no preset-name allowlist and no step bound",
+      "      6 actuations per 60 s",
+      "  granted      ptz_preset                  hall       no confirmation form",
+      "      no preset-name allowlist and no step bound",
+      "      the name must resolve to exactly one stored preset",
+      "      6 actuations per 60 s",
+      "  granted      ptz_move                    dome,hall  no confirmation form",
+      "      pan and tilt at most 30 and zoom at most 5 per call, as absolute values",
+      "      6 actuations per 60 s",
+      `  conditional  config_remediate (dry run)  dome,hall  ${held}`,
+      `      ${refuses}`,
+      `  conditional  config_remediate (approve)  dome,hall  ${form}`,
+      `      ${refuses}`,
+      "      6 actuations per 60 s, drawn before any later refusal and before the form",
+      "  every other registered tool and listed camera: not granted",
+      "",
+      'agent "zoomer"   cameras: dome',
+      "  granted      ptz_move                    dome  no confirmation form",
+      "      pan and tilt at most 0 and zoom at most 5 per call, as absolute values",
+      "      2 actuations per 60 s",
+      "  every other registered tool and listed camera: not granted",
+      "",
+      'agent "planner"   cameras: dome',
+      '  config groups: "Image"; a group not marked can still hold individually hard-denied parameters',
+      "  granted      commission_plan             dome  takes a spec and an optional track file, and the report reads neither",
+      `      ${refuses}`,
+      "      scenarios not eligible (a spec with scenarios needs config.aoa)",
+      "  granted      commission_apply (dry run)  dome  takes a spec and an optional track file, and the report reads neither",
+      `      ${refuses}`,
+      "      scenarios not eligible (a spec with scenarios needs config.aoa)",
+      "  every other registered tool and listed camera: not granted"],
+    ["a preset recall", 0, "",
+      'agent "operator"   cameras: dome, hall',
+      '  config groups: "Image"; a group not marked can still hold individually hard-denied parameters',
+      "granted  ptz_preset  hall  rule 20: granted by these two files",
+      "    no confirmation form",
+      "    no preset-name allowlist and no step bound",
+      "    the name must resolve to exactly one stored preset",
+      "    6 actuations per 60 s"],
+    ["a write tool", 0, "",
+      'agent "operator"   cameras: dome, hall',
+      '  config groups: "Image"; a group not marked can still hold individually hard-denied parameters',
+      `conditional  config_remediate (dry run)  dome  rule 17: ${held}`,
+      `    ${refuses}`,
+      `conditional  config_remediate (approve)  dome  rule 18: ${form}`,
+      `    ${refuses}`,
+      "    6 actuations per 60 s, drawn before any later refusal and before the form"],
+  ]);
+});
